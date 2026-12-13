@@ -1,0 +1,131 @@
+module sh.sysl.regex.similar
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.{Rng, rng}
+import sysl.text.str_builder
+import sh.sysl.regex.RegexReason
+
+// SIMILAR TO: the translation, the whole-text match, and a property test against a recursive
+// reference for `%`, `_` and literals.
+
+private rx_similar(text: string, p: string, escape: string) -> string = similar_to_match(text, p, escape) match
+    Ok(b) -> if b then "true" else "false"
+    Err(e) -> if e.reason == RegexReason.SimilarEscape then "escape" else "invalid"
+
+/** A reference for `similar_to` over `%`, `_` and literals: plain recursion. */
+private rt_similar(t: Buf[char], i: usize, p: Buf[char], j: usize) -> bool
+    if j == p.len() then return i == t.len()
+
+    if p[j] == '%'
+        for k in i..t.len()
+            if rt_similar(t, k, p, j + 1) then return true
+
+        return false
+
+    i < t.len() && (p[j] == '_' || p[j] == t[i]) && rt_similar(t, i + 1, p, j + 1)
+
+@test
+random_similar_to_wildcard_patterns_agree_with_a_recursive_reference()
+    var r = rng(0x5e9e_0004, 3)
+    val alphabet = ['a', 'b', '%', '_']
+    val letters = ['a', 'b', 'c']
+
+    for _ in 0..<1500
+        var p = str_builder()
+        val pc = buf[char]()
+
+        for _ in 0..<usize(r.below(6))
+            val c = alphabet[usize(r.below(4))]
+            pc.push(c)
+            p.push(s"$c")
+
+        var t = str_builder()
+        val tc = buf[char]()
+
+        for _ in 0..<usize(r.below(7))
+            val c = letters[usize(r.below(3))]
+            tc.push(c)
+            t.push(s"$c")
+
+        val text = t.finish()
+        val pattern = p.finish()
+        val want = if rt_similar(tc, 0, pc, 0) then "true" else "false"
+
+        assert_eq(rx_similar(text, pattern, ""), want, s"'$text' similar to '$pattern'")
+
+@test
+similar_to_translates_to_an_anchored_are()
+    assert_eq(similar_to_regex("a%_.", "").unwrap(), "^(?:a.*.\\.)$")
+    assert_eq(similar_to_regex("(a|b)*[c-d]{2}", "").unwrap(), "^(?:(a|b)*[c-d]{2})$")
+
+@test
+similar_to_matches_the_whole_text()
+    assert_eq(rx_similar("abc", "abc", ""), "true")
+    assert_eq(rx_similar("abc", "b", ""), "false")
+    assert_eq(rx_similar("abc", "ab", ""), "false")
+
+@test
+similar_to_wildcards_match_runs_and_single_characters()
+    assert_eq(rx_similar("abc", "a%", ""), "true")
+    assert_eq(rx_similar("abc", "_bc", ""), "true")
+    assert_eq(rx_similar("abc", "_c", ""), "false")
+    assert_eq(rx_similar("a\nb", "a%b", ""), "true")
+    assert_eq(rx_similar("", "%", ""), "true")
+    assert_eq(rx_similar("", "", ""), "true")
+    assert_eq(rx_similar("a", "", ""), "false")
+
+@test
+similar_to_keeps_alternation_repetition_and_brackets()
+    assert_eq(rx_similar("abc", "%(b|d)%", ""), "true")
+    assert_eq(rx_similar("abc", "%(x|d)%", ""), "false")
+    assert_eq(rx_similar("aaa", "a+", ""), "true")
+    assert_eq(rx_similar("aa", "a{2}", ""), "true")
+    assert_eq(rx_similar("aaa", "a{2}", ""), "false")
+    assert_eq(rx_similar("cab", "[a-c]+", ""), "true")
+    assert_eq(rx_similar("d", "[^a-c]", ""), "true")
+    assert_eq(rx_similar("", "a?", ""), "true")
+
+@test
+similar_to_treats_are_metacharacters_as_ordinary()
+    assert_eq(rx_similar("abc", "a.c", ""), "false")
+    assert_eq(rx_similar("a.c", "a.c", ""), "true")
+    assert_eq(rx_similar("a$^", "a$^", ""), "true")
+    assert_eq(rx_similar("a\\b", "a\\b", ""), "true")
+    assert_eq(rx_similar("[\\]", "[[]\\]", ""), "true")
+
+@test
+similar_to_escape_makes_the_next_character_ordinary()
+    assert_eq(rx_similar("100%", "100\\%", "\\"), "true")
+    assert_eq(rx_similar("1000", "100\\%", "\\"), "false")
+    assert_eq(rx_similar("a_b", "a#_b", "#"), "true")
+    assert_eq(rx_similar("a#b", "a##b", "#"), "true")
+    assert_eq(rx_similar("a.b", "a#.b", "#"), "true")
+    assert_eq(rx_similar("a]", "a[#]]", "#"), "true")
+    assert_eq(rx_similar("é", "#é", "#"), "true")
+
+@test
+similar_to_without_an_escape_has_no_escape_character()
+    assert_eq(rx_similar("a\\", "a\\", ""), "true")
+
+@test
+similar_to_accepts_iso_upper_case_class_names()
+    assert_eq(rx_similar("abc", "[[:ALPHA:]]+", ""), "true")
+    assert_eq(rx_similar(" \t", "[[:WHITESPACE:]]+", ""), "true")
+    assert_eq(rx_similar("12", "[[:DIGIT:]]+", ""), "true")
+    assert_eq(rx_similar("a1", "[[:alnum:]]+", ""), "true")
+
+@test
+a_similar_to_escape_of_two_characters_is_a_similar_escape_error()
+    assert_eq(rx_similar("a", "a", "ab"), "escape")
+
+@test
+a_similar_to_pattern_ending_with_its_escape_is_a_similar_escape_error()
+    assert_eq(rx_similar("a", "a#", "#"), "escape")
+    assert_eq(similar_to_regex("ab#", "#").unwrap_err().offset, 2)
+
+@test
+an_invalid_similar_to_pattern_is_refused_when_compiled()
+    assert_eq(rx_similar("a", "(a", ""), "invalid")
+    assert_eq(rx_similar("a", "[a", ""), "invalid")
+    assert_eq(rx_similar("a", "*", ""), "invalid")

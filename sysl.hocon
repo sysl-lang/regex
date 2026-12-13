@@ -1,0 +1,25 @@
+// Regular expressions in pure sysl, searched in linear time.
+//
+// This is the block a consumer writes to reach it:
+//
+//     dependencies {
+//       regex { git = "github.com/sysl-lang/regex", version = "0.1.0" }
+//     }
+//
+// The coordinate names the package, `regex`; the modules a program imports are `sh.sysl.regex` and,
+// for SQL's `SIMILAR TO`, `sh.sysl.regex.similar`.
+
+package {
+  name    = "regex"
+  version = "0.1.0"
+
+  // The compiler it was written and tested against.
+  sysl = "0.20.0"
+}
+
+// **`heap = true`**: a compiled program, its bracket sets and the search's thread lists are sized by
+// the pattern and the text, which are known only at run time. Nothing here touches the operating
+// system, and there is no C.
+requires {
+  heap = true
+}
