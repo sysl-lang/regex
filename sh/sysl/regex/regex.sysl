@@ -16,10 +16,10 @@ import sysl.unicode.{Category, category, is_alpha, is_lower, is_space, is_upper,
 //
 // Which match is found follows PostgreSQL: the match that starts earliest, and of those the longest
 // when the pattern as a whole is greedy and the shortest when it is not (§9.7.3.5's rules for a
-// pattern's greediness). Subexpressions are then assigned within that match by priority: earlier
-// choices first, a greedy quantifier preferring more iterations and a non-greedy one fewer, an
-// alternation preferring its earlier branch. Text is matched by code point; positions are code-point
-// indexes into a `RegexSubject`, which also knows each one's byte offset.
+// pattern's greediness). Groups are then placed within that match as PostgreSQL places them, by
+// dissecting it over a tree of the pattern's subexpressions (`RxDNode`, `Regex.dissect`). Text is
+// matched by code point; positions are code-point indexes into a `RegexSubject`, which also knows
+// each one's byte offset.
 
 /** The largest count a bound `{m,n}` may name (PostgreSQL's `DUPMAX`). */
 const MaxRegexRepeat: u32 = 255
@@ -37,6 +37,14 @@ private const RxUnbounded: u32 = 0xffffffff
 
 /** A capture slot no thread has written. */
 const RegexUnset: usize = 0xffffffffffffffff
+
+// A node's flags (PostgreSQL's `subre` flags): the greediness it prefers, whether greediness clashes
+// inside it, and whether it holds a capturing group.
+private const RxLonger: u8 = 1
+private const RxShorter: u8 = 2
+private const RxPrefs: u8 = 3
+private const RxMixed: u8 = 4
+private const RxCaps: u8 = 8
 
 // Assertion kinds.
 private const RxBolText: u8 = 1
@@ -312,6 +320,27 @@ enum RxInst derives Eq
     RxAssert(kind: u8)
     RxMatch
 
+/** What a node of the dissection tree is: a leaf whose inside holds no group, a capturing group, a
+ * concatenation of two parts, an alternation (its branches a run of `dkids`), or a repetition
+ * `child{0,max}`.
+ */
+enum RxDKind
+    RxDLeaf
+    RxDCap(cap: usize, child: usize)
+    RxDCat(left: usize, right: usize)
+    RxDAlt(start: usize, len: usize)
+    RxDIter(child: usize, max: u32)
+
+/** A node of the dissection tree, PostgreSQL's subexpression tree, which places each group inside a
+ * match whose extent is known. Its code is the program range `lo..<hi`, entered at `lo` and left only
+ * by reaching `hi`; `short` is whether it prefers the shortest match.
+ */
+struct RxDNode
+    kind: RxDKind
+    lo: usize
+    hi: usize
+    short: bool
+
 /** What a backslash escape stands for: a character (`kind` 0), a named class (1, `cls`, negated when
  * `neg`) or an assertion (2, `cls` the assertion kind).
  */
@@ -322,7 +351,9 @@ private struct RxEsc
     neg: bool
 
 /** A compiled pattern. `groups` is how many capturing subexpressions it has; `greedy` is whether the
- * pattern as a whole prefers the longest match.
+ * pattern as a whole prefers the longest match. When it has groups, `dnodes` is its dissection tree
+ * (rooted at `droot`, alternations' branches in `dkids`) and `preds` lists, for each instruction
+ * `pc`, the instructions that reach it without consuming, from `preds_at[pc]` to `preds_at[pc + 1]`.
  */
 struct Regex
     prog: Buf[RxInst]
@@ -330,6 +361,11 @@ struct Regex
     groups: usize
     greedy: bool
     flags: RegexFlags
+    dnodes: Buf[RxDNode]
+    dkids: Buf[usize]
+    droot: usize
+    preds_at: Buf[usize]
+    preds: Buf[usize]
 
     /** The first match in `subject` that starts at code point `from` or later, or `None`. Assertions
      * see the whole subject, so `^` does not match at `from` unless a line starts there.
@@ -482,67 +518,221 @@ struct Regex
 
         if best_s == RegexUnset then return None
 
-        if self.groups == 0 || !caps
-            val slots = buf_filled(2 * (self.groups + 1), RegexUnset)
-            slots[0] = best_s
-            slots[1] = best_e
-            return Some(RegexMatch(best_s, best_e, slots))
+        var slots = buf_filled(2 * (self.groups + 1), RegexUnset)
+        slots[0] = best_s
+        slots[1] = best_e
 
-        Some(RegexMatch(best_s, best_e, self.captures(subject, best_s, best_e)))
+        if self.groups > 0 && caps
+            var sc = RxScratch(rx_list(size), rx_list(size), buf[usize]())
+            self.dissect(subject, &sc, self.droot, best_s, best_e, &slots)
+
+        Some(RegexMatch(best_s, best_e, slots))
 
     /** Whether `subject` has a match anywhere. */
     is_match(self, subject: RegexSubject) -> bool = self.search(subject, 0, false).is_some()
 
-    /** The capture slots of the highest-priority path that matches exactly code points `s..<e`. */
-    private captures(self, subject: RegexSubject, s: usize, e: usize) -> Buf[usize]
-        val nslots = 2 * (self.groups + 1)
-        val size = self.prog.len()
-        var cur = rx_list(size)
-        var next = rx_list(size)
-        var stack = buf[RxFrame]()
-        var work = buf_filled(nslots, RegexUnset)
-
-        self.add_caps(&cur, &stack, &work, 0, s, subject)
-
-        var pos = s
+    /** Places the groups of dissection node `d` inside code points `b..<e`, which `d` is known to match,
+     * as PostgreSQL's `cdissect` does. A concatenation cuts where its left part can end and its right
+     * part can start: at the last such point, or the first when the left part prefers the shortest
+     * match. An alternation takes its first branch that matches `b..<e`. A repetition splits `b..<e`
+     * into non-empty iterations, each as long as it can be (as short, when the repeated node prefers
+     * the shortest match) while the rest can still be split within the bound, and only its last
+     * iteration's groups are reported. A segment that one node matches needs a forward run of its
+     * program; one that a right part matches, a backward run.
+     */
+    private dissect(self, subject: RegexSubject, sc: *RxScratch, d0: usize, b0: usize, e: usize, slots: *Buf[usize])
+        var d = d0
+        var b = b0
 
         loop
-            if pos == e
-                for i in 0..<cur.dense.len()
-                    if self.prog[cur.dense[i]] == RxMatch
-                        val out = buf_filled(nslots, RegexUnset)
+            val node = self.dnodes[d]
 
-                        for k in 0..<nslots
-                            out[k] = cur.data[i * nslots + k]
+            node.kind match
+                RxDLeaf -> return
+                RxDCap(cap, child) ->
+                    slots[2 * cap] = b
+                    slots[2 * cap + 1] = e
+                    d = child
+                RxDCat(left, right) ->
+                    val l = self.dnodes[left]
+                    val r = self.dnodes[right]
+                    val ends = self.forward(subject, sc, l.lo, l.hi, b, e)
+                    val starts = self.backward(subject, sc, r.lo, r.hi, b, e, false)
+                    var mid = RegexUnset
 
-                        out[0] = s
-                        out[1] = e
-                        return out
+                    for x in b..e
+                        if ends[x - b] && starts[x - b] != RegexUnset
+                            mid = x
 
-                break
+                            if l.short then break
+
+                    if mid == RegexUnset then return
+
+                    self.dissect(subject, sc, left, b, mid, slots)
+                    d = right
+                    b = mid
+                RxDAlt(start, len) ->
+                    var taken = RegexUnset
+
+                    for i in 0..<len
+                        val k = self.dkids[start + i]
+
+                        if self.forward(subject, sc, self.dnodes[k].lo, self.dnodes[k].hi, b, e)[e - b]
+                            taken = k
+                            break
+
+                    if taken == RegexUnset then return
+
+                    d = taken
+                RxDIter(child, max) ->
+                    val c = self.dnodes[child]
+
+                    if b == e
+                        // An empty segment is one empty iteration if the node prefers the longest
+                        // match and can match empty, and otherwise none.
+                        if c.short || !self.forward(subject, sc, c.lo, c.hi, b, b)[0] then return
+                    else
+                        val first = b
+                        val need = self.backward(subject, sc, c.lo, c.hi, first, e, true)
+                        var used: usize = 1
+
+                        loop
+                            val ends = self.forward(subject, sc, c.lo, c.hi, b, e)
+                            var x = RegexUnset
+
+                            for y in b + 1..e
+                                val n = need[y - first]
+
+                                if ends[y - b] && n != RegexUnset && (max == RxUnbounded || n + used <= usize(max))
+                                    x = y
+
+                                    if c.short then break
+
+                            if x == RegexUnset then return
+                            if x == e then break
+
+                            b = x
+                            used += 1
+
+                    d = child
+
+    /** For each code point `x` of `b..=limit`, whether the program from `lo` reaches `hi` having
+     * consumed exactly `b..<x`.
+     */
+    private forward(self, subject: RegexSubject, sc: *RxScratch, lo: usize, hi: usize, b: usize, limit: usize) -> Buf[bool]
+        val ends = buf_filled(limit - b + 1, false)
+
+        sc.cur.clear()
+        sc.next.clear()
+        self.add_forward(&sc.cur, &sc.stack, lo, hi, b, subject)
+
+        var pos = b
+
+        loop
+            if sc.cur.has(hi) then ends[pos - b] = true
+            if pos >= limit || sc.cur.dense.len() == 0 then break
 
             val c = subject.chars[pos]
 
-            for i in 0..<cur.dense.len()
-                val pc = cur.dense[i]
+            for i in 0..<sc.cur.dense.len()
+                val pc = sc.cur.dense[i]
 
-                if self.step(self.prog[pc], c)
-                    for k in 0..<nslots
-                        work[k] = cur.data[i * nslots + k]
+                if pc != hi && self.step(self.prog[pc], c) then self.add_forward(&sc.next, &sc.stack, pc + 1, hi, pos + 1, subject)
 
-                    self.add_caps(&next, &stack, &work, pc + 1, pos + 1, subject)
-
-            val t = cur
-            cur = next
-            next = t
-            next.clear()
+            val t = sc.cur
+            sc.cur = sc.next
+            sc.next = t
+            sc.next.clear()
             pos += 1
 
-        // The extent came from a search over the same program, so a path to it always exists.
-        val out = buf_filled(nslots, RegexUnset)
-        out[0] = s
-        out[1] = e
+        ends
+
+    /** As `add_plain` for a run of the range ending at `hi`, which is not followed. */
+    private add_forward(self, list: *RxList, stack: *Buf[usize], pc0: usize, hi: usize, pos: usize, subject: RegexSubject)
+        stack.push(pc0)
+
+        while stack.len() > 0
+            val pc = stack.pop().unwrap()
+
+            if list.has(pc) then continue
+
+            list.insert(pc)
+
+            if pc == hi then continue
+
+            self.prog[pc] match
+                RxJmp(x) -> stack.push(x)
+                RxSplit(x, y) ->
+                    stack.push(y)
+                    stack.push(x)
+                RxSave(_) -> stack.push(pc + 1)
+                RxAssert(k) ->
+                    if rx_assert(k, subject, pos) then stack.push(pc + 1)
+                _ -> ()
+
+    /** Runs the range `lo..<hi` backward from code point `e` down to `b`. Without `chain`, entry `x - b`
+     * of the answer is set (not `RegexUnset`) when the range matches exactly `x..<e`. With `chain` it is
+     * the fewest non-empty matches of the range that cover `x..<e` end to end (0 at `e`): a position
+     * found is seeded again, and each thread carries the least count of the seeds it came from.
+     */
+    private backward(self, subject: RegexSubject, sc: *RxScratch, lo: usize, hi: usize, b: usize, e: usize, chain: bool) -> Buf[usize]
+        val out = buf_filled(e - b + 1, RegexUnset)
+
+        sc.cur.clear()
+        sc.next.clear()
+        self.add_backward(&sc.cur, &sc.stack, hi, 0, lo, hi, e, subject)
+
+        var pos = e
+
+        loop
+            if !chain
+                if sc.cur.has(lo) then out[pos - b] = 0
+            else if pos == e
+                out[pos - b] = 0
+            else if sc.cur.has(lo)
+                out[pos - b] = sc.cur.data[sc.cur.sparse[lo]] + 1
+                self.add_backward(&sc.cur, &sc.stack, hi, out[pos - b], lo, hi, pos, subject)
+
+            if pos <= b || sc.cur.dense.len() == 0 then break
+
+            val c = subject.chars[pos - 1]
+
+            for i in 0..<sc.cur.dense.len()
+                val s = sc.cur.dense[i]
+
+                if s > lo && self.step(self.prog[s - 1], c) then self.add_backward(&sc.next, &sc.stack, s - 1, sc.cur.data[i], lo, hi, pos - 1, subject)
+
+            val t = sc.cur
+            sc.cur = sc.next
+            sc.next = t
+            sc.next.clear()
+            pos -= 1
+
         out
+
+    /** Adds `pc0` with count `count` to `list`, then everything that reaches it without consuming at
+     * code point `pos` within `lo..<hi`; a state already present keeps the lesser count, and one whose
+     * count falls is explored again.
+     */
+    private add_backward(self, list: *RxList, stack: *Buf[usize], pc0: usize, count: usize, lo: usize, hi: usize, pos: usize, subject: RegexSubject)
+        if !rx_lower(list, pc0, count) then return
+
+        stack.push(pc0)
+
+        while stack.len() > 0
+            val pc = stack.pop().unwrap()
+            val k = list.data[list.sparse[pc]]
+
+            for i in self.preds_at[pc]..<self.preds_at[pc + 1]
+                val q = self.preds[i]
+
+                if q < lo || q >= hi then continue
+
+                val open = self.prog[q] match
+                    RxAssert(kind) -> rx_assert(kind, subject, pos)
+                    _ -> true
+
+                if open && rx_lower(list, q, k) then stack.push(q)
 
     /** Whether consuming instruction `inst` accepts `c`. */
     private step(self, inst: RxInst, c: char) -> bool = inst match
@@ -575,55 +765,30 @@ struct Regex
                 RxAssert(k) ->
                     if rx_assert(k, subject, pos) then stack.push(pc + 1)
                 _ -> ()
-
-    /** As `add_plain`, in priority order, each state carrying the capture slots of the first path
-     * that reached it; `work` holds the slots of the path being followed and is restored as the walk
-     * backs out of a `RxSave`.
-     */
-    private add_caps(self, list: *RxList, stack: *Buf[RxFrame], work: *Buf[usize], pc0: usize, pos: usize, subject: RegexSubject)
-        val nslots = work.len()
-
-        stack.push(RxFrame(pc0, 0, 0, false))
-
-        while stack.len() > 0
-            val f = stack.pop().unwrap()
-
-            if f.restore
-                work[f.slot] = f.value
-                continue
-
-            val pc = f.pc
-
-            if list.has(pc) then continue
-
-            list.insert(pc)
-
-            for k in 0..<nslots
-                list.data.push(work[k])
-
-            self.prog[pc] match
-                RxJmp(x) -> stack.push(RxFrame(x, 0, 0, false))
-                RxSplit(x, y) ->
-                    stack.push(RxFrame(y, 0, 0, false))
-                    stack.push(RxFrame(x, 0, 0, false))
-                RxSave(slot) ->
-                    stack.push(RxFrame(0, slot, work[slot], true))
-                    work[slot] = pos
-                    stack.push(RxFrame(pc + 1, 0, 0, false))
-                RxAssert(k) ->
-                    if rx_assert(k, subject, pos) then stack.push(RxFrame(pc + 1, 0, 0, false))
-                _ -> ()
 end Regex
 
-/** A step of the capture walk: explore `pc`, or (when `restore`) put `value` back in slot `slot`. */
-private struct RxFrame
-    pc: usize
-    slot: usize
-    value: usize
-    restore: bool
+/** The state lists and walk stack the dissection's runs reuse. */
+private struct RxScratch
+    cur: RxList
+    next: RxList
+    stack: Buf[usize]
 
-/** A set of NFA states in insertion order, with a fixed number of data words per state (a thread's
- * start, or its capture slots), cleared in O(1).
+/** Adds `pc` to `list` with `count`, or lowers the count it has; whether either happened. */
+private rx_lower(list: *RxList, pc: usize, count: usize) -> bool
+    if !list.has(pc)
+        list.insert(pc)
+        list.data.push(count)
+        return true
+
+    val i = list.sparse[pc]
+
+    if count >= list.data[i] then return false
+
+    list.data[i] = count
+    true
+
+/** A set of NFA states in insertion order, with one data word per state (a thread's start, or a
+ * count), cleared in O(1).
  */
 private struct RxList
     dense: Buf[usize]
@@ -724,11 +889,62 @@ regex_compile_with(pattern: string, flags: RegexFlags) -> Result[Regex, RegexErr
     for c in pattern.chars
         pat.push(c)
 
-    var b = RxBuilder(pat, 0, flags, buf[RxNode](), buf[usize](), buf[RxClass](), 0, buf[RxInst]())
+    var b = RxBuilder(pat, 0, flags, buf[RxNode](), buf[usize](), buf[RxClass](), 0, buf[RxInst](), buf[u8](), buf[RxDNode](), buf[usize](), RegexUnset)
 
     b.compile() match
-        Ok(greedy) -> Ok(Regex(b.prog, b.sets, b.groups, greedy, b.flags))
+        Ok(greedy) ->
+            val (preds_at, preds) = rx_preds(b.prog, b.groups > 0)
+            Ok(Regex(b.prog, b.sets, b.groups, greedy, b.flags, b.dnodes, b.dkids, b.droot, preds_at, preds))
         Err(e) -> Err(RegexError(e.reason, if e.reason == RegexReason.TooComplex then 0 else b.at, e.message))
+
+/** For each instruction of `prog`, the instructions that reach it without consuming, as a run of the
+ * second list from the first's entry for it to its next (both empty unless `want`).
+ */
+private rx_preds(prog: Buf[RxInst], want: bool) -> (Buf[usize], Buf[usize])
+    val at = buf[usize]()
+    val preds = buf[usize]()
+
+    if !want then return (at, preds)
+
+    val count = buf_filled(prog.len() + 2, usize(0))
+
+    for pc in 0..<prog.len()
+        prog[pc] match
+            RxSplit(x, y) ->
+                count[x + 1] += 1
+                count[y + 1] += 1
+            RxJmp(x) -> count[x + 1] += 1
+            RxSave(_) | RxAssert(_) -> count[pc + 2] += 1
+            _ -> ()
+
+    for i in 1..<count.len()
+        count[i] += count[i - 1]
+
+    val fill = buf[usize]()
+
+    for i in 0..<count.len()
+        at.push(count[i])
+        fill.push(count[i])
+
+    for _ in 0..<count[count.len() - 1]
+        preds.push(0)
+
+    for pc in 0..<prog.len()
+        prog[pc] match
+            RxSplit(x, y) ->
+                preds[fill[x]] = pc
+                fill[x] += 1
+                preds[fill[y]] = pc
+                fill[y] += 1
+            RxJmp(x) ->
+                preds[fill[x]] = pc
+                fill[x] += 1
+            RxSave(_) | RxAssert(_) ->
+                preds[fill[pc + 1]] = pc
+                fill[pc + 1] += 1
+            _ -> ()
+
+    (at, preds)
 
 private rx_fail[T](reason: RegexReason, message: string) -> Result[T, RegexError] = Err(RegexError(reason, 0, message))
 
@@ -811,7 +1027,8 @@ private rx_char_at(subject: RegexSubject, at: usize) -> usize
     lo
 
 /** The parser and compiler of one pattern: the pattern's code points and the cursor into them, the
- * options (which embedded options may change), the tree being built and the program compiled from it.
+ * options (which embedded options may change), the tree being built, the program compiled from it,
+ * each node's flags, and the dissection tree.
  */
 private struct RxBuilder
     pat: Buf[char]
@@ -822,6 +1039,10 @@ private struct RxBuilder
     sets: Buf[RxClass]
     groups: usize
     prog: Buf[RxInst]
+    fl: Buf[u8]
+    dnodes: Buf[RxDNode]
+    dkids: Buf[usize]
+    droot: usize
 
     more(self) -> bool = self.at < self.pat.len()
 
@@ -889,16 +1110,19 @@ private struct RxBuilder
      */
     compile(*self) -> Result[bool, RegexError]
         val root = self.parse_pattern()?
-        val greedy = self.attr(root) != 2
+
+        // A node's children come before it in `nodes`, so one pass in order sees them first.
+        for n in 0..<self.nodes.len()
+            self.fl.push(self.flags_of(n))
 
         self.prog.push(RxSave(0))
-        self.emit(root)?
+        self.droot = self.emit(root, self.groups > 0)?
         self.prog.push(RxSave(1))
         self.prog.push(RxMatch)
 
         if self.prog.len() > MaxRegexProgram then return rx_fail(RegexReason.TooComplex, "the regular expression is too complex")
 
-        Ok(greedy)
+        Ok(self.fl[root] & RxShorter == 0)
 
     /** A run of nodes as one:empty, the node itself, or a concatenation (`alt` false) or alternation. */
     sequence(*self, items: Buf[usize], alt: bool) -> usize
@@ -1280,23 +1504,55 @@ private struct RxBuilder
 
         Ok(v)
 
-    /** The greediness of node `n` (PostgreSQL 17 §9.7.3.5): 0 none, 1 greedy, 2 non-greedy. */
-    attr(self, n: usize) -> u8 = self.nodes[n] match
-        RxNGroup(child, _) -> self.attr(child)
+    /** PostgreSQL's flags for node `n` (its `subre` flags), its children's already in `fl`: the
+     * greediness it prefers (`RxLonger` or `RxShorter`, from its first quantified atom, §9.7.3.5),
+     * `RxMixed` when greediness clashes inside it, and `RxCaps` when it holds a capturing group.
+     */
+    flags_of(self, n: usize) -> u8 = self.nodes[n] match
+        RxNGroup(child, cap) -> self.fl[child] | (if cap > 0 then RxCaps else 0)
         RxNCat(start, len) ->
-            for i in 0..<len
-                val a = self.attr(self.kids[start + i])
-                if a != 0 then return a
+            var all: u8 = 0
+            var pref: u8 = 0
 
-            0
-        RxNAlt(_, _) -> 1
+            for i in 0..<len
+                val f = self.fl[self.kids[start + i]]
+
+                if pref == 0 then pref = f & RxPrefs
+
+                all |= f
+
+            rx_up(all) | pref
+        RxNAlt(start, len) ->
+            var all = RxLonger
+
+            for i in 0..<len
+                all |= rx_up(RxLonger | self.fl[self.kids[start + i]])
+
+            all
         RxNRep(child, _, _, greedy, exact) ->
-            if exact then self.attr(child) else if greedy then 1 else 2
+            val q: u8 = if exact then 0 else if greedy then RxLonger else RxShorter
+            val f = self.fl[child]
+
+            rx_up(q | f) | (if q != 0 then q else f & RxPrefs)
         _ -> 0
 
-    /** Appends the program for node `n`. */
-    emit(*self, n: usize) -> Result[unit, RegexError]
+    /** Whether node `n` prefers the shortest match. */
+    short(self, n: usize) -> bool = self.fl[n] & RxShorter != 0
+
+    dnode(*self, kind: RxDKind, lo: usize, short: bool) -> usize
+        self.dnodes.push(RxDNode(kind, lo, self.prog.len(), short))
+        self.dnodes.len() - 1
+
+    /** Appends the program for node `n`; when `want`, also the dissection tree for this copy of it,
+     * answering its index (otherwise `RegexUnset`). The tree has PostgreSQL's shape: a node without a
+     * capturing group is one leaf, whatever is inside it.
+     */
+    emit(*self, n: usize, want: bool) -> Result[usize, RegexError]
         if self.prog.len() > MaxRegexProgram then return rx_fail(RegexReason.TooComplex, "the regular expression is too complex")
+
+        val lo = self.prog.len()
+        val caps = want && self.fl[n] & RxCaps != 0
+        var d = RegexUnset
 
         self.nodes[n] match
             RxNEmpty -> ()
@@ -1307,58 +1563,161 @@ private struct RxBuilder
             RxNGroup(child, cap) ->
                 if cap > 0 then self.prog.push(RxSave(2 * cap))
 
-                self.emit(child)?
+                val c = self.emit(child, caps)?
 
                 if cap > 0 then self.prog.push(RxSave(2 * cap + 1))
+
+                if caps then d = if cap > 0 then self.dnode(RxDCap(cap, c), lo, self.short(n)) else c
             RxNCat(start, len) ->
-                for i in 0..<len
-                    self.emit(self.kids[start + i])?
+                if caps
+                    d = self.emit_parts(n, start, len)?
+                else
+                    for i in 0..<len
+                        self.emit(self.kids[start + i], false)?
             RxNAlt(start, len) ->
                 val jumps = buf[usize]()
+                val branches = buf[usize]()
 
                 for i in 0..<len
                     if i + 1 < len
                         val split = self.prog.len()
                         self.prog.push(RxSplit(0, 0))
-                        self.emit(self.kids[start + i])?
+                        branches.push(self.emit(self.kids[start + i], caps)?)
                         jumps.push(self.prog.len())
                         self.prog.push(RxJmp(0))
                         self.prog[split] = RxSplit(split + 1, self.prog.len())
                     else
-                        self.emit(self.kids[start + i])?
+                        branches.push(self.emit(self.kids[start + i], caps)?)
 
                 for j in jumps
                     self.prog[j] = RxJmp(self.prog.len())
+
+                if caps
+                    val first = self.dkids.len()
+
+                    for b in branches
+                        self.dkids.push(b)
+
+                    d = self.dnode(RxDAlt(first, len), lo, false)
             RxNRep(child, min, max, greedy, _) ->
-                for _ in 0..<min
-                    self.emit(child)?
-
-                    if self.prog.len() > MaxRegexProgram then return rx_fail(RegexReason.TooComplex, "the regular expression is too complex")
-
-                if max == RxUnbounded
-                    val top = self.prog.len()
-                    self.prog.push(RxSplit(0, 0))
-                    self.emit(child)?
-                    self.prog.push(RxJmp(top))
-                    val out = self.prog.len()
-                    self.prog[top] = if greedy then RxSplit(top + 1, out) else RxSplit(out, top + 1)
+                if !caps || max == 0
+                    self.emit_rep(child, min, max, greedy)?
+                else if min == 1 && max == 1
+                    d = self.emit(child, true)?
+                else if min > 0
+                    // PostgreSQL's x{m,n} as x{m-1,n-1}x: only the last iteration's groups are reported.
+                    self.emit_rep(child, min - 1, if max == RxUnbounded then max else max - 1, greedy)?
+                    val prefix = self.dnode(RxDLeaf, lo, self.short(n))
+                    val last = self.emit(child, true)?
+                    d = self.dnode(RxDCat(prefix, last), lo, self.short(n))
                 else
-                    val holes = buf[usize]()
+                    d = self.emit_iter(n, child, max, greedy)?
 
-                    for _ in min..<max
-                        holes.push(self.prog.len())
-                        self.prog.push(RxSplit(0, 0))
-                        self.emit(child)?
+        if want && d == RegexUnset then d = self.dnode(RxDLeaf, lo, self.short(n))
 
-                        if self.prog.len() > MaxRegexProgram then return rx_fail(RegexReason.TooComplex, "the regular expression is too complex")
+        Ok(d)
 
-                    val out = self.prog.len()
+    /** Appends `child{min,max}` without a dissection tree. */
+    emit_rep(*self, child: usize, min: u32, max: u32, greedy: bool) -> Result[unit, RegexError]
+        for _ in 0..<min
+            self.emit(child, false)?
 
-                    for h in holes
-                        self.prog[h] = if greedy then RxSplit(h + 1, out) else RxSplit(out, h + 1)
+            if self.prog.len() > MaxRegexProgram then return rx_fail(RegexReason.TooComplex, "the regular expression is too complex")
+
+        if max == RxUnbounded
+            val top = self.prog.len()
+            self.prog.push(RxSplit(0, 0))
+            self.emit(child, false)?
+            self.prog.push(RxJmp(top))
+            val out = self.prog.len()
+            self.prog[top] = if greedy then RxSplit(top + 1, out) else RxSplit(out, top + 1)
+        else
+            val holes = buf[usize]()
+
+            for _ in min..<max
+                holes.push(self.prog.len())
+                self.prog.push(RxSplit(0, 0))
+                self.emit(child, false)?
+
+                if self.prog.len() > MaxRegexProgram then return rx_fail(RegexReason.TooComplex, "the regular expression is too complex")
+
+            val out = self.prog.len()
+
+            for h in holes
+                self.prog[h] = if greedy then RxSplit(h + 1, out) else RxSplit(out, h + 1)
 
         Ok(())
+
+    /** Appends `child{0,max}` (node `n`) with an iteration node over its first copy of `child`. */
+    emit_iter(*self, n: usize, child: usize, max: u32, greedy: bool) -> Result[usize, RegexError]
+        val lo = self.prog.len()
+        var c = RegexUnset
+
+        if max == RxUnbounded
+            self.prog.push(RxSplit(0, 0))
+            c = self.emit(child, true)?
+            self.prog.push(RxJmp(lo))
+            val out = self.prog.len()
+            self.prog[lo] = if greedy then RxSplit(lo + 1, out) else RxSplit(out, lo + 1)
+        else
+            val holes = buf[usize]()
+
+            for i in 0..<max
+                holes.push(self.prog.len())
+                self.prog.push(RxSplit(0, 0))
+
+                val x = self.emit(child, i == 0)?
+
+                if i == 0 then c = x
+                if self.prog.len() > MaxRegexProgram then return rx_fail(RegexReason.TooComplex, "the regular expression is too complex")
+
+            val out = self.prog.len()
+
+            for h in holes
+                self.prog[h] = if greedy then RxSplit(h + 1, out) else RxSplit(out, h + 1)
+
+        Ok(self.dnode(RxDIter(c, max), lo, self.short(n)))
+
+    /** Appends concatenation `n` (its items a run of `kids`) with its dissection tree, cut as
+     * PostgreSQL's parser cuts a branch: a run of items without groups whose greediness does not clash
+     * is one leaf, every other item is a node of its own, and the parts nest to the right.
+     */
+    emit_parts(*self, n: usize, start: usize, len: usize) -> Result[usize, RegexError]
+        val parts = buf[usize]()
+        var leaf = self.prog.len()
+        var prefs: u8 = 0
+
+        for i in 0..<len
+            val k = self.kids[start + i]
+            val f = self.fl[k]
+
+            if f & (RxCaps | RxMixed) == 0 && (prefs | f & RxPrefs) != RxPrefs
+                prefs |= f & RxPrefs
+                self.emit(k, false)?
+            else
+                if self.prog.len() > leaf then parts.push(self.dnode(RxDLeaf, leaf, prefs == RxShorter))
+
+                parts.push(self.emit(k, true)?)
+                leaf = self.prog.len()
+                prefs = 0
+
+        if self.prog.len() > leaf || parts.len() == 0 then parts.push(self.dnode(RxDLeaf, leaf, prefs == RxShorter))
+
+        var r = parts[parts.len() - 1]
+        var i = parts.len() - 1
+
+        while i > 0
+            i -= 1
+
+            val l = parts[i]
+            self.dnodes.push(RxDNode(RxDCat(l, r), self.dnodes[l].lo, self.dnodes[r].hi, if i == 0 then self.short(n) else self.dnodes[l].short))
+            r = self.dnodes.len() - 1
+
+        Ok(r)
 end RxBuilder
+
+/** PostgreSQL's `UP`: the flags a node passes to its parent, a clash of greediness becoming `RxMixed`. */
+private rx_up(f: u8) -> u8 = (f & ~RxPrefs) | (if f & RxPrefs == RxPrefs then RxMixed else 0)
 
 private rx_esc_char(c: char) -> RxEsc = RxEsc(0, c, 0, false)
 

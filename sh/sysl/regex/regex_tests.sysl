@@ -122,7 +122,7 @@ private struct RtGen
                 out.push("(?:")
                 val c = self.expr(out, depth - 1)
                 out.push(")")
-                c
+                self.add(RtGroup(c, 0))
             _ -> self.atom_leaf(out)
 
     expr(*self, out: *StrBuilder, depth: usize) -> usize
@@ -184,6 +184,9 @@ private struct RtGen
 private struct RtRef
     nodes: Buf[RtNode]
     text: Buf[char]
+    groups: usize
+
+    blank(self) -> Buf[usize] = buf_filled(2 * (self.groups + 1), RegexUnset)
 
     results(self, n: usize, pos: usize, caps: Buf[usize]) -> Buf[RtRes]
         val out = buf[RtRes]()
@@ -206,10 +209,13 @@ private struct RtRef
                 if pos == len then out.push(RtRes(pos, caps))
             RtGroup(child, cap) ->
                 for r in self.results(child, pos, caps)
-                    val c = rt_copy(r.caps)
-                    c[2 * cap] = pos
-                    c[2 * cap + 1] = r.end
-                    out.push(RtRes(r.end, c))
+                    if cap == 0
+                        out.push(r)
+                    else
+                        val c = rt_copy(r.caps)
+                        c[2 * cap] = pos
+                        c[2 * cap + 1] = r.end
+                        out.push(RtRes(r.end, c))
             RtCat(l, r) ->
                 for a in self.results(l, pos, caps)
                     for b in self.results(r, a.end, a.caps)
@@ -270,6 +276,205 @@ private struct RtRef
         RtRep(child, _, _, greedy, exact) -> if exact then self.attr(child) else if greedy then 1 else 2
         _ -> 0
 
+    // The dissection reference: PostgreSQL's rules for where groups fall, applied by brute force. Which
+    // segments a node matches comes from enumerating every way it matches (`results`), every cut
+    // point is tried, and a repetition's iterations are searched by backtracking in PostgreSQL's order.
+
+    /** The items of `n` as the parser sees a branch: nested concatenations flattened. */
+    items(self, n: usize, out: *Buf[usize])
+        self.nodes[n] match
+            RtCat(l, r) ->
+                self.items(l, out)
+                self.items(r, out)
+            _ -> out.push(n)
+
+    /** Node flags: 1 prefers longest, 2 shortest, 4 greediness clashes inside, 8 holds a group. */
+    flags(self, n: usize) -> u8 = self.nodes[n] match
+        RtGroup(child, cap) -> self.flags(child) | (if cap > 0 then 8 else 0)
+        RtCat(_, _) ->
+            var its = buf[usize]()
+            self.items(n, &its)
+            var all: u8 = 0
+            var pref: u8 = 0
+
+            for k in its
+                val f = self.flags(k)
+                if pref == 0 then pref = f & 3
+                all |= f
+
+            rt_up(all) | pref
+        RtAlt(l, r) -> 1 | rt_up(1 | self.flags(l)) | rt_up(1 | self.flags(r))
+        RtRep(child, _, _, greedy, exact) ->
+            val q: u8 = if exact then 0 else if greedy then 1 else 2
+            val f = self.flags(child)
+            rt_up(q | f) | (if q != 0 then q else f & 3)
+        _ -> 0
+
+    /** Where a run of `its` (from `a` to before `z`) can end when started at `pos`. */
+    seq_ends(self, its: Buf[usize], a: usize, z: usize, pos: usize) -> Buf[bool]
+        val n = self.text.len()
+        var cur = buf_filled(n + 1, false)
+        cur[pos] = true
+
+        for i in a..<z
+            val next = buf_filled(n + 1, false)
+
+            for p in 0..n
+                if cur[p]
+                    for r in self.results(its[i], p, self.blank())
+                        next[r.end] = true
+
+            cur = next
+
+        cur
+
+    one(self, n: usize) -> Buf[usize]
+        val b = buf[usize]()
+        b.push(n)
+        b
+
+    /** Whether node `n` matches exactly `b..<e`. */
+    spans(self, n: usize, b: usize, e: usize) -> bool = self.seq_ends(self.one(n), 0, 1, b)[e]
+
+    dissect(self, n: usize, b: usize, e: usize, slots: *Buf[usize])
+        if self.flags(n) & 8 == 0 then return
+
+        self.nodes[n] match
+            RtGroup(child, cap) ->
+                if cap > 0
+                    slots[2 * cap] = b
+                    slots[2 * cap + 1] = e
+
+                self.dissect(child, b, e, slots)
+            RtCat(_, _) ->
+                var its = buf[usize]()
+                self.items(n, &its)
+
+                // Parts: [from, to) runs of items; a run without groups or clashes is one leaf.
+                val from = buf[usize]()
+                val to = buf[usize]()
+                val short = buf[bool]()
+                var leaf: usize = 0
+                var prefs: u8 = 0
+
+                for i in 0..<its.len()
+                    val f = self.flags(its[i])
+
+                    if f & 12 == 0 && (prefs | (f & 3)) != 3
+                        prefs |= f & 3
+                    else
+                        if i > leaf
+                            from.push(leaf)
+                            to.push(i)
+                            short.push(prefs == 2)
+
+                        from.push(i)
+                        to.push(i + 1)
+                        short.push(f & 2 != 0)
+                        leaf = i + 1
+                        prefs = 0
+
+                if its.len() > leaf
+                    from.push(leaf)
+                    to.push(its.len())
+                    short.push(prefs == 2)
+
+                var s = b
+
+                for k in 0..<from.len()
+                    var cut = e
+
+                    if k + 1 < from.len()
+                        val left = self.seq_ends(its, from[k], to[k], s)
+                        cut = RegexUnset
+
+                        for m in s..e
+                            if left[m] && self.seq_ends(its, from[k + 1], its.len(), m)[e]
+                                if !short[k] || cut == RegexUnset then cut = m
+
+                    if to[k] == from[k] + 1 then self.dissect(its[from[k]], s, cut, slots)
+
+                    s = cut
+            RtAlt(l, r) ->
+                if self.spans(l, b, e) then self.dissect(l, b, e, slots) else self.dissect(r, b, e, slots)
+            RtRep(child, min, max, _, _) ->
+                if max == 0 then return
+                if min == 1 && max == 1
+                    self.dissect(child, b, e, slots)
+                    return
+
+                val cshort = self.flags(child) & 2 != 0
+
+                if min > 0
+                    var cut = RegexUnset
+                    val rshort = self.flags(n) & 2 != 0
+
+                    for m in b..e
+                        if self.rep_ends(child, min - 1, if max == RtStar then max else max - 1, b)[m] && self.spans(child, m, e)
+                            if !rshort || cut == RegexUnset then cut = m
+
+                    self.dissect(child, cut, e, slots)
+                    return
+
+                if b == e
+                    if !cshort && self.spans(child, b, b) then self.dissect(child, b, b, slots)
+
+                    return
+
+                val last = self.split(child, max, cshort, b, e, 1)
+                self.dissect(child, last, e, slots)
+            _ -> ()
+
+    /** Where `lo` to `hi` matches of `child` can end, started at `pos`. */
+    rep_ends(self, child: usize, lo: u32, hi: u32, pos: usize) -> Buf[bool]
+        val n = self.text.len()
+        var cur = buf_filled(n + 1, false)
+        val acc = buf_filled(n + 1, false)
+        cur[pos] = true
+        var k: u32 = 0
+
+        loop
+            if k >= lo
+                for p in 0..n
+                    if cur[p] then acc[p] = true
+
+            if k == hi || k > lo + u32(n) + 1 then break
+
+            val next = buf_filled(n + 1, false)
+
+            for p in 0..n
+                if cur[p]
+                    for r in self.results(child, p, self.blank())
+                        next[r.end] = true
+
+            cur = next
+            k += 1
+
+        acc
+
+    /** PostgreSQL's search for a repetition's iterations over `p..<e`: non-empty matches of `child`,
+     * at most `max` in all, each as long (or, when `short`, as short) as leaves the rest splittable;
+     * the start of the last iteration, or `RegexUnset` when there is no split.
+     */
+    split(self, child: usize, max: u32, short: bool, p: usize, e: usize, k: u32) -> usize
+        if max != RtStar && k > max then return RegexUnset
+
+        val ends = self.seq_ends(self.one(child), 0, 1, p)
+
+        for i in 0..<e - p
+            val x = if short then p + 1 + i else e - i
+
+            if ends[x]
+                if x == e then return p
+
+                val last = self.split(child, max, short, x, e, k + 1)
+
+                if last != RegexUnset then return last
+
+        RegexUnset
+
+private rt_up(f: u8) -> u8 = (f & ~u8(3)) | (if f & 3 == 3 then 4 else 0)
+
 private rt_copy(b: Buf[usize]) -> Buf[usize]
     val out = buf[usize]()
 
@@ -293,12 +498,11 @@ private rt_expect(rf: RtRef, root: usize, groups: usize) -> (string, Buf[usize])
                 if greedy && r.end > e then e = r.end
                 if !greedy && r.end < e then e = r.end
 
-            for r in rs
-                if r.end == e
-                    val c = rt_copy(r.caps)
-                    c[0] = s
-                    c[1] = e
-                    return (s"$s,$e", c)
+            var c = buf_filled(nslots, RegexUnset)
+            c[0] = s
+            c[1] = e
+            rf.dissect(root, s, e, &c)
+            return (s"$s,$e", c)
 
     ("none", buf[usize]())
 
@@ -328,7 +532,7 @@ private rt_property(seed: u64, patterns: usize, depth: usize)
             val len = usize(g.r.below(7))
             val text = rt_text(&g.r, len)
             val subj = regex_subject(text)
-            val rf = RtRef(g.nodes, subj.chars)
+            val rf = RtRef(g.nodes, subj.chars, g.groups)
             val (want, slots) = rt_expect(rf, root, g.groups)
 
             re.find(subj, 0) match
@@ -527,22 +731,140 @@ star_plus_and_question_mark_repeat_as_documented()
 @test
 a_star_of_a_star_matches_without_looping()
     assert_eq(rx_groups("(a*)*", "", "aaa"), "aaa|aaa")
-    assert_eq(rx_groups("(a*)*", "", "b"), "|-")
+    assert_eq(rx_groups("(a*)*", "", "b"), "|")
     assert_eq(rx_groups("(a*)+", "", "b"), "|")
     assert_eq(rx_groups("(a*)*b", "", "aab"), "aab|aa")
 
-// TODO: un-ignore when captures are assigned by PostgreSQL's subexpression-greediness rule (each
-// subexpression, left to right, takes its longest or shortest share of the match) rather than by
-// path priority.
-@test(ignore: "captures follow path priority, not PostgreSQL's per-subexpression greediness")
+// ---------------------------------------------------------------------------------------------------
+// Where groups fall inside an ambiguous match: PostgreSQL's dissection. Every expected value here is
+// what PostgreSQL 16 answers for `regexp_match`.
+
+@test
 ambiguous_captures_follow_postgresql_greediness_left_to_right()
     assert_eq(rx_groups("(a|ab)(c|bcd)(d*)", "", "abcd"), "abcd|ab|c|d")
     assert_eq(rx_groups("(a|ab)(b*)", "", "ab"), "ab|ab|")
 
 @test
+a_concatenation_cuts_at_its_greedy_left_parts_longest_share()
+    assert_eq(rx_groups("(a*)(a*?)$", "", "aaa"), "aaa|aaa|")
+    assert_eq(rx_groups("(.*)(\\d+)", "", "abc123"), "abc123|abc12|3")
+    assert_eq(rx_groups("(.*)c(.*)", "", "abcdcef"), "abcdcef|abcd|ef")
+    assert_eq(rx_groups("(a+|b+)(b+|c+)", "", "aabbcc"), "aabb|aa|bb")
+    assert_eq(rx_groups("(ab|a)(bc|c)", "", "abc"), "abc|ab|c")
+    assert_eq(rx_groups("(a|ab)(bc|c)", "", "abc"), "abc|ab|c")
+
+@test
+a_concatenation_cuts_at_its_non_greedy_left_parts_shortest_share()
+    assert_eq(rx_groups("(a*?)(a*)$", "", "aaa"), "aaa||aaa")
+    assert_eq(rx_groups("b(a*?)(a*)$", "", "baaa"), "baaa||aaa")
+    assert_eq(rx_groups("(.*?)(\\d+)$", "", "abc123"), "abc123|abc|123")
+    assert_eq(rx_groups("(\\d+)(.*?)", "", "123abc"), "123abc|123|abc")
+    assert_eq(rx_groups("(a+?)(a*)", "", "aaa"), "a|a|")
+    assert_eq(rx_groups("(.*?)c(.*)", "", "abcdcef"), "abc|ab|")
+
+@test
+mixed_greediness_follows_postgresqls_documented_examples()
+    assert_eq(rx_groups("Y*([0-9]{1,3})", "", "XY1234Z"), "Y123|123")
+    assert_eq(rx_groups("Y*?([0-9]{1,3})", "", "XY1234Z"), "Y1|1")
+    assert_eq(rx_groups("(.*)(\\d+)(.*)", "", "abc01234xyz"), "abc01234xyz|abc0123|4|xyz")
+    assert_eq(rx_groups("(.*?)(\\d+)(.*)", "", "abc01234xyz"), "abc0|abc|0|")
+    assert_eq(rx_groups("(?:(.*?)(\\d+)(.*)){1,1}", "", "abc01234xyz"), "abc01234xyz|abc|01234|xyz")
+    assert_eq(rx_groups("(.*?)(\\d+)(.*)$", "", "abc01234xyz"), "abc01234xyz|abc|01234|xyz")
+    assert_eq(rx_groups("(xy{1,1}?)(y*)", "", "xyyy"), "xy|xy|")
+    assert_eq(rx_groups("(xy{1,1}?)(y*)$", "", "xyyy"), "xyyy|xy|yy")
+    assert_eq(rx_groups("x(y{1,1}?)(y*)", "", "xyyy"), "xy|y|")
+    assert_eq(rx_groups("(y{2}?)(y*)$", "", "yyyy"), "yyyy|yy|yy")
+
+@test
+nested_groups_are_dissected_inside_their_parents_share()
+    assert_eq(rx_groups("(a|ab)((c|bcd)(d*))", "", "abcd"), "abcd|ab|cd|c|d")
+    assert_eq(rx_groups("((a*?)a*)(a*)$", "", "aaa"), "aaa|||aaa")
+    assert_eq(rx_groups("(?:(a*?)a*)(a*)$", "", "aaa"), "aaa||aaa")
+    assert_eq(rx_groups("(a*?)(?:a*(a*))$", "", "aaa"), "aaa||")
+
+@test
+items_without_groups_form_one_part_unless_their_greediness_clashes()
+    assert_eq(rx_groups("a?(?:ab)?(b?)$", "", "ab"), "ab|")
+    assert_eq(rx_groups("a??(?:ab)??(b?)$", "", "ab"), "ab|b")
+    assert_eq(rx_groups("a?(ab)?(b?)$", "", "ab"), "ab|-|b")
+    assert_eq(rx_groups("a*?a*(a*)$", "", "aaa"), "aaa|")
+    assert_eq(rx_groups("a?a*?(a*)$", "", "aaa"), "aaa|aa")
+    assert_eq(rx_groups("x*a*?(a*)$", "", "aaa"), "aaa|aaa")
+    assert_eq(rx_groups("(?:x*a*?)(a*)$", "", "aaa"), "aaa|")
+    assert_eq(rx_groups("(?:a*?a*)(a*)$", "", "aaa"), "aaa|aaa")
+    assert_eq(rx_groups("(?:a|ab)(c|bcd)(d*)$", "", "abcd"), "abcd|c|d")
+    assert_eq(rx_groups("(a*)a*?(a*)$", "", "aaa"), "aaa|aaa|")
+    assert_eq(rx_groups("(a*?)a*(a*)$", "", "aaa"), "aaa||")
+
+@test
+an_alternation_takes_its_first_branch_that_spans_the_share()
+    assert_eq(rx_groups("(a)|b", "", "b"), "b|-")
+    assert_eq(rx_groups("(a)|(ab)", "", "ab"), "ab|-|ab")
+    assert_eq(rx_groups("(a)|(a)", "", "a"), "a|a|-")
+    assert_eq(rx_groups("(a*)|(b)", "", "b"), "b|-|b")
+
+@test
 a_repeated_group_reports_its_last_iteration()
     assert_eq(rx_groups("(a|b)+", "", "abba"), "abba|a")
-    assert_eq(rx_groups("(?:(a)|(b))+", "", "ab"), "ab|a|b")
+    assert_eq(rx_groups("(.)*", "", "abc"), "abc|c")
+    assert_eq(rx_groups("((.)(.))*", "", "abcd"), "abcd|cd|c|d")
+    assert_eq(rx_groups("(a|aa)*$", "", "aaa"), "aaa|a")
+    assert_eq(rx_groups("(a{1,2})*$", "", "aaa"), "aaa|a")
+
+@test
+groups_from_earlier_iterations_are_not_reported()
+    assert_eq(rx_groups("(?:(a)|(b))+", "", "ab"), "ab|-|b")
+    assert_eq(rx_groups("((a)|(b))*", "", "ab"), "ab|b|-|b")
+    assert_eq(rx_groups("((a)|(b))*", "", "ba"), "ba|a|a|-")
+    assert_eq(rx_groups("(a(b)?)+", "", "aba"), "aba|a|-")
+    assert_eq(rx_groups("((a)|b)+", "", "ab"), "ab|b|-")
+
+@test
+a_repetition_of_at_least_one_cuts_its_last_iteration_off_by_its_own_greediness()
+    assert_eq(rx_groups("(a*)+$", "", "aa"), "aa|")
+    assert_eq(rx_groups("(a*?)+$", "", "aa"), "aa|")
+    assert_eq(rx_groups("(a|aa)+$", "", "aaa"), "aaa|a")
+    assert_eq(rx_groups("(a|aa)+?$", "", "aaa"), "aaa|aa")
+    assert_eq(rx_groups("(a|aa){2}$", "", "aaa"), "aaa|a")
+    assert_eq(rx_groups("(a|aa){1,3}?$", "", "aaaa"), "aaaa|aa")
+    assert_eq(rx_groups("(a?){3}$", "", "aa"), "aa|")
+    assert_eq(rx_groups("(a*?){2}(a*)$", "", "aaaa"), "aaaa||aaaa")
+    assert_eq(rx_groups("(a*){2}(a*)$", "", "aaaa"), "aaaa||")
+    assert_eq(rx_groups("x(a*){2,5}$", "", "xa"), "xa|")
+
+@test
+a_repetition_from_zero_splits_by_the_repeated_groups_greediness()
+    assert_eq(rx_groups("(a*)*$", "", "aa"), "aa|aa")
+    assert_eq(rx_groups("(a*?)*$", "", "aaa"), "aaa|a")
+    assert_eq(rx_groups("(a*)*?$", "", "aa"), "aa|aa")
+    assert_eq(rx_groups("(a*?){0,2}$", "", "aaa"), "aaa|aa")
+    assert_eq(rx_groups("(a*){0,2}$", "", "aaa"), "aaa|aaa")
+    assert_eq(rx_groups("(a?){0,3}$", "", "aa"), "aa|a")
+    assert_eq(rx_groups("(?:(a*?)b)*", "", "aabab"), "aabab|a")
+    assert_eq(rx_groups("(a*?b)*", "", "aabab"), "aabab|ab")
+    assert_eq(rx_groups("(a|b)*?(b)", "", "abb"), "ab|a|b")
+    assert_eq(rx_groups("(a*)*?(a)", "", "aaa"), "a||a")
+    assert_eq(rx_groups("(a|ab)*?(b*)c", "", "abbc"), "abbc|a|bb")
+
+@test
+an_optional_group_on_an_empty_share_is_empty_or_absent_as_postgresql_has_it()
+    assert_eq(rx_groups("(a)?b", "", "b"), "b|-")
+    assert_eq(rx_groups("b(a)?c", "", "bc"), "bc|-")
+    assert_eq(rx_groups("b(a*)*c", "", "bc"), "bc|")
+    assert_eq(rx_groups("b(a*?)*c", "", "bc"), "bc|-")
+    assert_eq(rx_groups("b(a?)??c", "", "bc"), "bc|")
+    assert_eq(rx_groups("(a)??", "", "a"), "|-")
+    assert_eq(rx_groups("(a?)??", "", "a"), "|")
+    assert_eq(rx_groups("b(?:(a)|())*c", "", "bc"), "bc|-|")
+    assert_eq(rx_groups("(a)*", "", "b"), "|-")
+    assert_eq(rx_groups("(a?)*", "", "b"), "|")
+    assert_eq(rx_groups("(a?){0,5}$", "", ""), "|")
+
+@test
+assertions_inside_a_dissected_share_see_the_whole_text()
+    assert_eq(rx_groups("(^a|b)+", "", "ab"), "ab|b")
+    assert_eq(rx_groups("(\\ma|b)(c)", "", "bc"), "bc|b|c")
+    assert_eq(rx_groups("(.)(\\M)", "", "ab"), "b|b|")
 
 @test
 nested_bounds_expand()
@@ -949,6 +1271,16 @@ nested_pluses_finish()
 @test
 a_long_match_with_captures_finishes()
     assert_eq(rx_groups("(a|b)*(c)", "", rx_repeat("ab", 10000) + "c").len, 20000 + 1 + 1 + 1 + 1 + 1)
+
+@test
+dissecting_nested_repeated_groups_over_a_long_text_finishes()
+    val text = rx_repeat("aab", 1500)
+    assert_eq(rx_groups("(((a|aa)+)(b?))*", "", text), s"$text|aab|aa|a|b")
+
+@test
+dissecting_a_repetition_whose_every_iteration_looks_to_the_end_finishes()
+    val text = rx_repeat("a", 3000)
+    assert_eq(rx_groups("(a|a[ab]*c)*", "", text), s"$text|a")
 
 // ---------------------------------------------------------------------------------------------------
 // The string API: byte offsets, iteration, replacement and splitting.

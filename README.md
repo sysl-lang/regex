@@ -2,7 +2,8 @@
 
 Regular expressions for sysl, written in pure sysl and searched in **linear time**: a search costs
 O(text × pattern) whatever the pattern, because the engine simulates a Thompson NFA breadth-first and
-never backtracks. `(a*)*b` against a long run of `a`s finishes as fast as `ab` does. There is no C.
+never backtracks. `(a*)*b` against a long run of `a`s finishes as fast as `ab` does. Placing groups
+inside a match is polynomial too ([Where groups fall](#where-groups-fall)). There is no C.
 
 The pattern language today is **PostgreSQL's advanced regular expressions** (ARE, PostgreSQL 17
 §9.7.3), including the flags string (`c i n m p s w x t q g`), embedded options `(?i)`, the `***=`
@@ -66,11 +67,23 @@ are refused with `RegexReason.Unsupported`. Matching back references is NP-hard,
 the one-pass automaton; either would give up the linear-time guarantee that is this package's point.
 RE2 leaves them out for the same reason.
 
-**Known difference from PostgreSQL**: in a pattern whose groups can split a match more than one way,
-groups are assigned by path priority (earlier alternatives first, greedy quantifiers taking more), not
-by PostgreSQL's rule that each subexpression, left to right, takes its longest (or shortest) share.
-`(a|ab)(c|bcd)(d*)` on `abcd` gives `a`/`bcd`/`` where PostgreSQL gives `ab`/`c`/`d`. The match's
-extent is always PostgreSQL's. An ignored test holds the PostgreSQL answer.
+## Where groups fall
+
+In a pattern whose groups can split a match more than one way, groups are placed as PostgreSQL places
+them (the dissection in its `regexec.c`), once the match's extent is known. A concatenation is cut where
+its left part's longest share ends, or its shortest when the left part prefers the shortest match
+(§9.7.3.5's greediness rules); items without groups whose greediness agrees count as one part. An
+alternation takes its first branch that spans its share. `x{m,n}` with `m ≥ 1` is `x{m-1,n-1}x`, the
+group in the last `x`; `x*` and `x{0,n}` are split into non-empty iterations from the left, each as
+long as it can be (as short, when `x` prefers the shortest match). A repeated group reports its last
+iteration only. `(a|ab)(c|bcd)(d*)` on `abcd` gives `ab`/`c`/`d`, and `(a*?)(a*)$` on `aaa` gives
+``/`aaa`.
+
+**Cost.** Dissection runs only when groups are asked for (`captures`, `replace`) and the pattern has
+some; `is_match`, `find`, `find_all` and `split` stay O(text × pattern). Each concatenation or
+alternation costs one forward run of its left part and one backward run of its right part over its
+share, so dissecting a match costs O(text × pattern × nesting depth); a repetition holding a group
+adds one forward run per iteration, up to O(text² × pattern), as in PostgreSQL. Nothing backtracks.
 
 ## RE2: present and planned
 
@@ -85,8 +98,9 @@ for small inputs, and literal-prefix prefilters.
 
 ## Tests
 
-`sysl test .` runs 134 tests (one more ignored, the PostgreSQL capture rule above): random flat,
-nested and deep patterns checked against a backtracking reference written in the test file; random
+`sysl test .` runs 148 tests: random flat, nested and deep patterns whose extents are checked against
+a backtracking reference and whose groups against a brute-force application of PostgreSQL's
+dissection rules, both written in the test file; group placements PostgreSQL 16 answers; random
 `SIMILAR TO` wildcard patterns against a recursive reference; PostgreSQL's documented examples;
 every error reason; pathological patterns that take a backtracking matcher exponential time; and
 each API function. The suite also passes under AddressSanitizer
