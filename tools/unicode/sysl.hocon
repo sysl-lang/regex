@@ -1,0 +1,15 @@
+// Writes `sh/sysl/regex/ucd.sysl`, the Unicode general-category and script tables behind `\p{…}`,
+// from the Unicode Character Database files of the pinned Unicode version. The command is in the
+// generated file's header and the README.
+package {
+  name    = "regex-unicode-tools"
+  version = "0.1.0"
+  sysl    = "0.20.0"
+}
+
+requires {
+  os    = true
+  heap  = true
+  posix = true
+  libc  = true
+}

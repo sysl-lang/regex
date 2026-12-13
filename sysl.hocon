@@ -3,7 +3,7 @@
 // This is the block a consumer writes to reach it:
 //
 //     dependencies {
-//       regex { git = "github.com/sysl-lang/regex", version = "0.1.0" }
+//       regex { git = "github.com/sysl-lang/regex", version = "0.2.0" }
 //     }
 //
 // The coordinate names the package, `regex`; the modules a program imports are `sh.sysl.regex` and,
@@ -11,7 +11,7 @@
 
 package {
   name    = "regex"
-  version = "0.1.0"
+  version = "0.2.0"
 
   // The compiler it was written and tested against.
   sysl = "0.20.0"

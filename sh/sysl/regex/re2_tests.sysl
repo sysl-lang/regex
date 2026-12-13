@@ -1,0 +1,614 @@
+module sh.sysl.regex
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{StrBuilder, str_builder}
+
+// RE2's syntax (github.com/google/re2/wiki/Syntax) and its leftmost-first matching, one feature per
+// test, every error reason the front end gives, and every Unicode class. The examples marked "re2.h"
+// are the ones RE2's header documents (RE2 is Copyright (c) 2009 The RE2 Authors, BSD-3-Clause); no
+// RE2 test data is vendored. The random property tests against a backtracking reference are in
+// `regex_tests.sysl`, beside the reference.
+
+/** `p` in RE2's syntax searched in `text` from 0: "s,e" in code points, "none", or the error's reason
+ * and offset.
+ */
+private r2(p: string, text: string) -> string = regex_compile(p) match
+    Err(e) -> s"${e.reason.name()}@${e.offset}"
+    Ok(re) -> re.find(regex_subject(text), 0) match
+        Some(m) -> s"${m.start},${m.end}"
+        None -> "none"
+
+/** The match's groups' texts (0 the whole match), joined by `|`, `-` for one that took no part. */
+private g2(p: string, text: string) -> string
+    val re = regex_compile(p).unwrap()
+    val subj = regex_subject(text)
+
+    re.find(subj, 0) match
+        None -> "none"
+        Some(m) ->
+            var sb = str_builder()
+
+            for k in 0..<m.groups() + 1
+                if k > 0 then sb.push("|")
+
+                sb.push(m.group(subj, k).unwrap_or("-"))
+
+            sb.finish()
+
+/** The error reason of compiling `p` in RE2's syntax, or "ok". */
+private why(p: string) -> string = regex_compile(p) match
+    Err(e) -> e.reason.name()
+    Ok(_) -> "ok"
+
+private longest(p: string, text: string) -> string
+    var f = regex_default_flags()
+    f.longest = true
+
+    regex_compile_with(p, f).unwrap().find(regex_subject(text), 0) match
+        Some(m) -> s"${m.start},${m.end}"
+        None -> "none"
+
+// ---------------------------------------------------------------------------------------------------
+// Leftmost-first.
+
+@test
+an_alternation_prefers_its_first_branch_that_matches()
+    assert_eq(r2("a|ab", "ab"), "0,1")
+    assert_eq(r2("ab|a", "ab"), "0,2")
+    assert_eq(g2("(a|ab)(c|bcd)(d*)", "abcd"), "abcd|a|bcd|")
+
+@test
+the_earliest_start_wins_over_priority()
+    assert_eq(r2("b|ab", "ab"), "0,2")
+    assert_eq(r2("aa|b", "xab"), "2,3")
+
+@test
+greedy_quantifiers_take_as_much_as_they_can_and_lazy_ones_as_little()
+    assert_eq(r2("a+", "aaa"), "0,3")
+    assert_eq(r2("a+?", "aaa"), "0,1")
+    assert_eq(r2("a*?b", "aab"), "0,3")
+    assert_eq(r2("a??", "a"), "0,0")
+    assert_eq(r2("a{2,3}?", "aaa"), "0,2")
+    assert_eq(g2("(a+)(a*)", "aaa"), "aaa|aaa|")
+    assert_eq(g2("(a+?)(a*)", "aaa"), "aaa|a|aa")
+    assert_eq(g2("(a*?)(a*)$", "aaa"), "aaa||aaa")
+
+@test
+groups_follow_the_preferred_way_to_match()
+    assert_eq(g2("(a*)+", "b"), "|")
+    assert_eq(g2("(a|b)*", "abba"), "abba|a")
+    assert_eq(g2("(a)|b", "b"), "b|-")
+    assert_eq(g2("(a?)((ab)?)(b?)", "ab"), "ab|a||-|b")
+
+@test
+the_ungreedy_flag_swaps_greediness()
+    assert_eq(r2("(?U)a+", "aaa"), "0,1")
+    assert_eq(r2("(?U)a+?", "aaa"), "0,3")
+    assert_eq(r2("(?U:a+)a", "aaa"), "0,2")
+    assert_eq(r2("(?U)(?-U:a+)", "aaa"), "0,3")
+
+@test
+the_longest_option_matches_leftmost_longest()
+    assert_eq(longest("a|ab", "ab"), "0,2")
+    assert_eq(longest("a+?", "aaa"), "0,3")
+    assert_eq(longest("b|ab", "xab"), "1,3")
+
+// ---------------------------------------------------------------------------------------------------
+// Literals and escapes.
+
+@test
+the_dot_matches_any_character_but_a_newline_unless_s()
+    assert_eq(r2("a.c", "abc"), "0,3")
+    assert_eq(r2("a.c", "a\nc"), "none")
+    assert_eq(r2("(?s)a.c", "a\nc"), "0,3")
+    assert_eq(r2("(?s:.)", "\n"), "0,1")
+    assert_eq(r2(".", "é"), "0,1")
+
+@test
+hexadecimal_escapes_name_code_points()
+    assert_eq(r2("\\x41", "A"), "0,1")
+    assert_eq(r2("\\x{1F600}", "a😀"), "1,2")
+    assert_eq(r2("\\x{10FFFF}", "\u{10FFFF}"), "0,1")
+    assert_eq(r2("\\x{41}", "A"), "0,1")
+
+@test
+octal_escapes_take_up_to_three_digits()
+    assert_eq(r2("\\101", "A"), "0,1")
+    assert_eq(r2("\\0", "\u{0}"), "0,1")
+    assert_eq(r2("\\012", "\n"), "0,1")
+    assert_eq(r2("\\1011", "A1"), "0,2")
+
+@test
+control_escapes_name_their_characters()
+    assert_eq(r2("\\a\\f\\t\\n\\r\\v", "\u{7}\u{c}\t\n\r\u{b}"), "0,6")
+
+@test
+punctuation_after_a_backslash_is_literal()
+    assert_eq(r2("\\.\\*\\+\\?\\(\\)\\[\\]\\{\\}\\|\\^\\$\\\\", ".*+?()[]{}|^$\\"), "0,14")
+    assert_eq(r2("\\_\\-", "_-"), "0,2")
+
+@test
+q_to_e_quotes_literally()
+    assert_eq(r2("\\Qa.b*\\E", "a.b*"), "0,4")
+    assert_eq(r2("\\Qa.b", "axb"), "none")
+    assert_eq(r2("\\Qa.b", "a.b"), "0,3")
+    assert_eq(r2("\\Qab\\E+", "abbb"), "0,4")
+    assert_eq(r2("x\\Q\\Ey", "xy"), "0,2")
+    assert_eq(r2("\\Q(?i)\\E", "(?i)"), "0,4")
+
+@test
+re2_a_brace_not_starting_a_bound_is_literal()
+    assert_eq(r2("a{,2}", "a{,2}"), "0,5")
+    assert_eq(r2("a{", "a{"), "0,2")
+    assert_eq(r2("{", "{"), "0,1")
+    assert_eq(r2("a{x}", "a{x}"), "0,4")
+    assert_eq(r2("a{1", "a{1"), "0,3")
+
+// ---------------------------------------------------------------------------------------------------
+// Classes.
+
+@test
+a_class_matches_its_ranges_and_a_negated_one_matches_a_newline()
+    assert_eq(r2("[a-c]+", "xabcd"), "1,4")
+    assert_eq(r2("[^a-c]", "abz"), "2,3")
+    assert_eq(r2("[^a]", "\n"), "0,1")
+
+@test
+a_bracket_or_hyphen_first_and_a_hyphen_last_are_literal()
+    assert_eq(r2("[]a]+", "]a"), "0,2")
+    assert_eq(r2("[-a]+", "-a"), "0,2")
+    assert_eq(r2("[a-]+", "-a"), "0,2")
+    assert_eq(r2("[^]]", "]x"), "1,2")
+
+@test
+escapes_work_inside_a_class()
+    assert_eq(r2("[\\]]", "]"), "0,1")
+    assert_eq(r2("[\\x41-\\x43]+", "ABCD"), "0,3")
+    assert_eq(r2("[\\d\\s]+", "1 2x"), "0,3")
+    assert_eq(r2("[^\\d]", "1a"), "1,2")
+    assert_eq(r2("[\\D]", "1a"), "1,2")
+    assert_eq(r2("[\\n]", "\n"), "0,1")
+
+@test
+every_posix_class_is_re2s_ascii_class()
+    val ins = ["[[:alnum:]]", "a", "[[:alpha:]]", "Z", "[[:ascii:]]", "\u{7f}", "[[:blank:]]", "\t",
+               "[[:cntrl:]]", "\u{1f}", "[[:digit:]]", "7", "[[:graph:]]", "~", "[[:lower:]]", "q",
+               "[[:print:]]", " ", "[[:punct:]]", "!", "[[:space:]]", "\u{b}", "[[:upper:]]", "Q",
+               "[[:word:]]", "_", "[[:xdigit:]]", "f"]
+    val outs = ["[[:alnum:]]", "_", "[[:alpha:]]", "é", "[[:ascii:]]", "\u{80}", "[[:blank:]]", "\n",
+                "[[:cntrl:]]", " ", "[[:digit:]]", "a", "[[:graph:]]", " ", "[[:lower:]]", "Q",
+                "[[:print:]]", "\u{7f}", "[[:punct:]]", "a", "[[:space:]]", "x", "[[:upper:]]", "q",
+                "[[:word:]]", "-", "[[:xdigit:]]", "g"]
+    var i: usize = 0
+
+    while i < ins.len
+        assert_eq(r2(ins[i], ins[i + 1]), "0,1", ins[i])
+        assert_eq(r2(outs[i], outs[i + 1]), "none", outs[i])
+        i += 2
+
+@test
+a_negated_posix_class_matches_the_rest()
+    assert_eq(r2("[[:^alpha:]]", "ab1"), "2,3")
+    assert_eq(r2("[[:^digit:]x]", "1x"), "1,2")
+    assert_eq(r2("[[:^ascii:]]", "aé"), "1,2")
+
+@test
+perl_classes_are_ascii()
+    assert_eq(r2("\\d+", "a123"), "1,4")
+    assert_eq(r2("\\d", "٣"), "none")
+    assert_eq(r2("\\D", "1a"), "1,2")
+    assert_eq(r2("\\s+", "a \t\n\u{c}\rb"), "1,6")
+    assert_eq(r2("\\s", "\u{b}"), "none")
+    assert_eq(r2("\\S", " a"), "1,2")
+    assert_eq(r2("\\w+", "-ab_9-"), "1,5")
+    assert_eq(r2("\\w", "é"), "none")
+    assert_eq(r2("\\W", "a-"), "1,2")
+
+@test
+case_folding_applies_to_classes()
+    assert_eq(r2("(?i)[a-c]", "B"), "0,1")
+    assert_eq(r2("(?i)[[:upper:]]", "q"), "0,1")
+    assert_eq(r2("(?i)\\p{Lu}", "q"), "0,1")
+    assert_eq(r2("[a-c]", "B"), "none")
+
+// ---------------------------------------------------------------------------------------------------
+// Empty strings.
+
+@test
+caret_and_dollar_anchor_the_text_and_m_makes_them_lines()
+    assert_eq(r2("^a", "ba"), "none")
+    assert_eq(r2("a$", "a\n"), "none")
+    assert_eq(r2("(?m)a$", "a\nb"), "0,1")
+    assert_eq(r2("(?m)^b", "a\nb"), "2,3")
+    assert_eq(r2("(?m:^)b", "a\nb"), "2,3")
+
+@test
+text_anchors_ignore_m()
+    assert_eq(r2("(?m)\\Ab", "a\nb"), "none")
+    assert_eq(r2("(?m)a\\z", "a\nb"), "none")
+    assert_eq(r2("\\Aa", "a"), "0,1")
+    assert_eq(r2("b\\z", "ab"), "1,2")
+
+@test
+word_boundaries_are_ascii()
+    assert_eq(r2("\\bfoo\\b", "a foo b"), "2,5")
+    assert_eq(r2("\\bfoo\\b", "afoo"), "none")
+    assert_eq(r2("\\ba", "éa"), "1,2")
+    assert_eq(r2("\\Boo", "foo"), "1,3")
+    assert_eq(r2("\\B", ""), "0,0")
+
+@test
+an_empty_string_may_be_repeated()
+    assert_eq(r2("^*a", "a"), "0,1")
+    assert_eq(r2("(?:\\b)+a", "a"), "0,1")
+
+// ---------------------------------------------------------------------------------------------------
+// Flags and groups.
+
+@test
+the_i_flag_folds_case_to_the_end_of_its_group()
+    assert_eq(r2("(?i)abc", "xABC"), "1,4")
+    assert_eq(r2("(?i:a)b", "Ab"), "0,2")
+    assert_eq(r2("(?i:a)b", "AB"), "none")
+    assert_eq(r2("a(?i)b", "aB"), "0,2")
+    assert_eq(r2("(a(?i)b)c", "aBC"), "none")
+    assert_eq(r2("(a(?i)b)c", "aBc"), "0,3")
+    assert_eq(r2("(?i)é", "É"), "0,1")
+    assert_eq(r2("(?i)a|b", "B"), "0,1")
+
+@test
+a_dash_turns_flags_off()
+    assert_eq(r2("(?i)a(?-i)b", "Ab"), "0,2")
+    assert_eq(r2("(?i)a(?-i)b", "AB"), "none")
+    assert_eq(r2("(?is-s:.)", "\n"), "none")
+    assert_eq(r2("(?m-m)a$", "a\nb"), "none")
+
+@test
+the_options_flags_set_the_defaults_that_the_pattern_may_change()
+    var f = regex_default_flags()
+    f.icase = true
+    assert(regex_compile_with("a", f).unwrap().is_match("A"))
+    assert(!regex_compile_with("(?-i)a", f).unwrap().is_match("A"))
+    f.literal = true
+    assert(regex_compile_with("a.(", f).unwrap().is_match("A.("))
+
+@test
+a_non_capturing_group_counts_no_group()
+    assert_eq(regex_compile("(?:ab)+(c)").unwrap().groups, 1)
+    assert_eq(g2("(?:ab)+(c)", "ababc"), "ababc|c")
+
+@test
+named_groups_are_numbered_with_the_rest()
+    val re = regex_compile("(?P<year>\\d{4})-(\\d\\d)-(?<day>\\d\\d)").unwrap()
+    val c = re.captures("on 2026-12-13").unwrap()
+
+    assert_eq(c.name("year"), Some("2026"))
+    assert_eq(c.name("day"), Some("13"))
+    assert_eq(c.group(2), Some("12"))
+    assert_eq(c.name("month"), None)
+    assert_eq(c.name_span("day"), Some(Span(11, 13)))
+    assert_eq(re.group_index("day"), Some(3))
+    assert_eq(re.group_index("none"), None)
+
+    val names = re.group_names()
+
+    assert_eq(names.len(), 4)
+    assert_eq(names[0], None)
+    assert_eq(names[1], Some("year"))
+    assert_eq(names[2], None)
+    assert_eq(names[3], Some("day"))
+
+@test
+a_named_group_that_took_no_part_is_none()
+    val c = regex_compile("(?P<a>x)|(?P<b>y)").unwrap().captures("y").unwrap()
+
+    assert_eq(c.name("a"), None)
+    assert_eq(c.name("b"), Some("y"))
+
+// ---------------------------------------------------------------------------------------------------
+// Repetition.
+
+@test
+re2_bounds_repeat_exactly_at_least_and_between()
+    assert_eq(r2("a{2}", "aaa"), "0,2")
+    assert_eq(r2("a{2,}", "aaaa"), "0,4")
+    assert_eq(r2("a{2,3}", "aaaa"), "0,3")
+    assert_eq(r2("a{0}b", "ab"), "1,2")
+    assert_eq(r2("a{0,0}", "a"), "0,0")
+    assert_eq(r2("a{2}", "a"), "none")
+
+@test
+the_largest_bound_is_1000()
+    assert_eq(why("a{1000}"), "ok")
+    assert_eq(why("a{0,1000}"), "ok")
+    assert_eq(r2("a{1000}", rx_re2_repeat("a", 1000)), "0,1000")
+
+private rx_re2_repeat(s: string, n: usize) -> string
+    var sb = str_builder()
+
+    for _ in 0..<n
+        sb.push(s)
+
+    sb.finish()
+
+// ---------------------------------------------------------------------------------------------------
+// Unicode classes.
+
+@test
+unicode_scripts_match_their_characters()
+    assert_eq(r2("\\p{Greek}+", "abc αβγ"), "4,7")
+    assert_eq(r2("\\p{Han}", "a中"), "1,2")
+    assert_eq(r2("\\p{Latin}", "αb"), "1,2")
+    assert_eq(r2("\\p{Cyrillic}", "яz"), "0,1")
+    assert_eq(r2("\\p{Common}", "a1"), "1,2")
+    assert_eq(r2("\\p{Inherited}", "e\u{301}"), "1,2")
+
+@test
+one_letter_and_two_letter_categories_match()
+    assert_eq(r2("\\pL", "1é"), "1,2")
+    assert_eq(r2("\\pN", "a٣"), "1,2")
+    assert_eq(r2("\\p{L}", "1é"), "1,2")
+    assert_eq(r2("\\p{Lu}", "aB"), "1,2")
+    assert_eq(r2("\\p{Nd}", "Ⅳ٣"), "1,2")
+    assert_eq(r2("\\p{Nl}", "Ⅳ"), "0,1")
+    assert_eq(r2("\\p{Zs}", "a\u{3000}"), "1,2")
+
+@test
+every_category_has_a_member()
+    val cases = ["Cc", "\u{1}", "Cf", "\u{ad}", "Co", "\u{e000}", "Cs", "", "Ll", "a", "Lm", "ʰ",
+                 "Lo", "א", "Lt", "ǅ", "Lu", "A", "Mc", "\u{903}", "Me", "\u{20dd}", "Mn", "\u{301}",
+                 "Nd", "0", "Nl", "Ⅰ", "No", "²", "Pc", "_", "Pd", "-", "Pe", ")", "Pf", "»", "Pi", "«",
+                 "Po", "!", "Ps", "(", "Sc", "$", "Sk", "^", "Sm", "+", "So", "©", "Zl", "\u{2028}",
+                 "Zp", "\u{2029}", "Zs", " ", "C", "\u{1}", "L", "a", "M", "\u{301}", "N", "0", "P", "!",
+                 "S", "+", "Z", " "]
+    var i: usize = 0
+
+    while i < cases.len
+        assert_eq(why(s"\\p{${cases[i]}}"), "ok", cases[i])
+
+        if cases[i + 1].len > 0
+            assert_eq(r2(s"\\p{${cases[i]}}", cases[i + 1]), "0,1", cases[i])
+            assert_eq(r2(s"\\P{${cases[i]}}", cases[i + 1]), "none", cases[i])
+
+        i += 2
+
+@test
+negation_by_capital_p_and_by_caret_cancel()
+    assert_eq(r2("\\P{Greek}", "αb"), "1,2")
+    assert_eq(r2("\\p{^Greek}", "αb"), "1,2")
+    assert_eq(r2("\\P{^Greek}", "bα"), "1,2")
+    assert_eq(r2("\\PL", "a1"), "1,2")
+
+@test
+unicode_classes_combine_inside_brackets()
+    assert_eq(r2("[\\p{Lu}\\d]+", "aB1c"), "1,3")
+    assert_eq(r2("[^\\p{L}]", "ab1"), "2,3")
+    assert_eq(r2("[\\P{L}]", "ab1"), "2,3")
+    assert_eq(r2("[^\\P{L}]", "1a"), "1,2")
+
+@test
+any_matches_every_character_a_newline_too()
+    assert_eq(r2("\\p{Any}", "\n"), "0,1")
+    assert_eq(r2("\\P{Any}", "a\n"), "none")
+
+@test
+the_tables_are_sorted_disjoint_and_from_unicode_18()
+    assert_eq(regex_unicode_version(), "18.0.0")
+    assert_eq(rx_ucd_starts[0], 0u32)
+
+    for t in 1..<rx_ucd_starts.len
+        val a = usize(rx_ucd_starts[t - 1])
+        val b = usize(rx_ucd_starts[t])
+
+        assert(b > a)
+
+        for k in a..<b
+            assert(rx_ucd_ranges[2 * k] <= rx_ucd_ranges[2 * k + 1])
+
+            if k > a then assert(rx_ucd_ranges[2 * k - 1] + 1 < rx_ucd_ranges[2 * k])
+
+    assert_eq(usize(rx_ucd_starts[rx_ucd_starts.len - 1]) * 2, rx_ucd_ranges.len)
+
+@test
+a_table_name_is_case_sensitive_and_exact()
+    assert_eq(rx_ucd_table("Greek"), rx_ucd_table("Greek"))
+    assert_eq(rx_ucd_table("greek"), RegexUnset)
+    assert_eq(rx_ucd_table("Old_Italic") != RegexUnset, true)
+    assert_eq(why("\\p{greek}"), "class")
+
+// ---------------------------------------------------------------------------------------------------
+// Errors, one reason at a time.
+
+@test
+a_bad_group_name_is_refused_as_group_name()
+    assert_eq(r2("(?P<>a)", ""), "group_name@5")
+    assert_eq(why("(?P<a-b>x)"), "group_name")
+    assert_eq(why("(?P<name"), "group_name")
+    assert_eq(why("(?<é>x)"), "group_name")
+
+@test
+a_name_used_twice_is_refused_as_duplicate_group_name()
+    assert_eq(why("(?P<a>x)(?P<a>y)"), "duplicate_group_name")
+    assert_eq(why("(?P<a>x)(?<a>y)"), "duplicate_group_name")
+
+@test
+a_repetition_of_a_repetition_is_refused_as_repetition_operator()
+    assert_eq(why("a**"), "repetition_operator")
+    assert_eq(why("a*+"), "repetition_operator")
+    assert_eq(why("a++"), "repetition_operator")
+    assert_eq(why("a?+"), "repetition_operator")
+    assert_eq(why("a{2}+"), "repetition_operator")
+    assert_eq(why("a*??"), "repetition_operator")
+    assert_eq(why("a{2}{3}"), "repetition_operator")
+
+@test
+a_repetition_with_nothing_to_repeat_is_refused_as_quantifier_operand()
+    assert_eq(why("*a"), "quantifier_operand")
+    assert_eq(why("a|+"), "quantifier_operand")
+    assert_eq(why("(?i)*"), "quantifier_operand")
+    assert_eq(why("(*)"), "quantifier_operand")
+    assert_eq(why("{2}"), "quantifier_operand")
+
+@test
+a_bad_count_is_refused_as_bad_repetition_count()
+    assert_eq(why("a{1001}"), "bad_repetition_count")
+    assert_eq(why("a{2,1001}"), "bad_repetition_count")
+    assert_eq(why("a{3,2}"), "bad_repetition_count")
+    assert_eq(why("a{99999999999}"), "bad_repetition_count")
+
+@test
+a_bad_escape_is_refused_as_escape()
+    assert_eq(r2("ab\\", ""), "escape@3")
+    assert_eq(why("\\q"), "escape")
+    assert_eq(why("\\Z"), "escape")
+    assert_eq(why("\\x{110000}"), "escape")
+    assert_eq(why("\\x{41"), "escape")
+    assert_eq(why("\\xZ"), "escape")
+    assert_eq(why("\\x4"), "escape")
+    assert_eq(why("\\é"), "escape")
+    assert_eq(why("[\\b]"), "escape")
+    assert_eq(why("\\p{Greek"), "escape")
+    assert_eq(why("\\p"), "escape")
+
+@test
+back_references_lookaround_and_any_byte_are_refused_as_unsupported()
+    assert_eq(why("(a)\\1"), "unsupported")
+    assert_eq(why("\\8"), "unsupported")
+    assert_eq(why("(?=a)"), "unsupported")
+    assert_eq(why("(?!a)"), "unsupported")
+    assert_eq(why("(?<=a)"), "unsupported")
+    assert_eq(why("(?<!a)"), "unsupported")
+    assert_eq(why("(?P=n)"), "unsupported")
+    assert_eq(why("(?P>n)"), "unsupported")
+    assert_eq(why("\\C"), "unsupported")
+
+@test
+a_bad_flag_group_is_refused_as_embedded_option()
+    assert_eq(why("(?z)"), "embedded_option")
+    assert_eq(why("(?)"), "embedded_option")
+    assert_eq(why("(?i-)"), "embedded_option")
+    assert_eq(why("(?-)"), "embedded_option")
+    assert_eq(why("(?i--m)"), "embedded_option")
+    assert_eq(why("(?#comment)"), "embedded_option")
+    assert_eq(why("(?x:a)"), "embedded_option")
+
+@test
+unbalanced_parentheses_are_refused_as_parentheses()
+    assert_eq(r2("(a", ""), "parentheses@2")
+    assert_eq(r2("a)", ""), "parentheses@1")
+    assert_eq(why("(?i"), "parentheses")
+    assert_eq(why("(?:a"), "parentheses")
+    assert_eq(why("(?P<n>a"), "parentheses")
+
+@test
+an_unclosed_class_is_refused_as_brackets()
+    assert_eq(why("[a"), "brackets")
+    assert_eq(why("[]"), "brackets")
+    assert_eq(why("[^"), "brackets")
+
+@test
+a_bad_range_is_refused_as_range()
+    assert_eq(why("[b-a]"), "range")
+    assert_eq(why("[\\d-z]"), "range")
+    assert_eq(why("[a-\\d]"), "range")
+    assert_eq(why("[\\pL-z]"), "range")
+
+@test
+re2_an_unknown_class_is_refused_as_class()
+    assert_eq(why("[[:foo:]]"), "class")
+    assert_eq(why("\\p{Foo}"), "class")
+    assert_eq(why("\\pX"), "class")
+    assert_eq(r2("[[:a]", "[:a"), "0,1")
+
+@test
+a_program_past_the_limit_is_refused_as_too_complex()
+    assert_eq(why("(a{1000}){1000}"), "too_complex")
+
+@test
+every_new_reason_has_its_name()
+    assert_eq(RegexReason.GroupName.name(), "group_name")
+    assert_eq(RegexReason.DuplicateGroupName.name(), "duplicate_group_name")
+    assert_eq(RegexReason.RepetitionOperator.name(), "repetition_operator")
+
+// ---------------------------------------------------------------------------------------------------
+// The API under RE2's syntax.
+
+@test
+compile_defaults_to_re2_syntax_and_compile_are_reads_postgresql_flags()
+    assert(Regex.compile("a|ab").unwrap().find("ab") == Some(Span(0, 1)))
+    assert(Regex.compile_are("a|ab", "").unwrap().find("ab") == Some(Span(0, 2)))
+    assert(Regex.compile_are("A", "i").unwrap().is_match("a"))
+    assert_eq(regex_default_flags().syntax, Syntax.Re2)
+    assert_eq(regex_are_default_flags().syntax, Syntax.Are)
+
+@test
+replace_fills_dollar_references()
+    val re = Regex.compile("(?P<user>\\w+)@(?P<host>\\w+)").unwrap()
+
+    assert_eq(re.replace("mail bob@host", "$2 at $1"), "mail host at bob")
+    assert_eq(re.replace("bob@host", "${host}!${user}"), "host!bob")
+    assert_eq(re.replace("bob@host", "${1}x"), "bobx")
+    assert_eq(re.replace("bob@host", "$$1"), "$1")
+    assert_eq(re.replace("bob@host", "$0"), "bob@host")
+    assert_eq(re.replace("bob@host", "a$"), "a$")
+    assert_eq(re.replace("bob@host", "$x"), "$x")
+    assert_eq(re.replace("bob@host", "${user"), "${user")
+    assert_eq(re.replace("bob@host", "${nobody}|$9|$10"), "||")
+
+@test
+replace_all_and_find_all_walk_leftmost_first_matches()
+    val re = Regex.compile("a|ab").unwrap()
+    val spans = buf[Span]()
+
+    for s in re.find_all("abab")
+        spans.push(s)
+
+    assert_eq(spans.len(), 2)
+    assert(spans[0] == Span(0, 1))
+    assert(spans[1] == Span(2, 3))
+    assert_eq(re.replace_all("abab", "<$0>"), "<a>b<a>b")
+    assert_eq(Regex.compile("x*").unwrap().replace_all("abc", "-"), "-a-b-c-")
+
+@test
+split_and_expand_work_under_re2_syntax()
+    val parts = Regex.compile(",\\s*").unwrap().split("a, b,c")
+
+    assert_eq(parts.len(), 3)
+    assert_eq(parts[2], "c")
+    assert_eq(Regex.compile("(\\w+)=(\\w+)").unwrap().captures("k=v").unwrap().expand("$2=$1"), "v=k")
+
+@test
+captures_report_byte_spans_under_re2_syntax()
+    val c = Regex.compile("(é+)(x)?").unwrap().captures("aéé").unwrap()
+
+    assert(c.span() == Span(1, 5))
+    assert(c.group_span(1) == Some(Span(1, 5)))
+    assert(c.group_span(2) == None)
+    assert_eq(c.len(), 2)
+
+// ---------------------------------------------------------------------------------------------------
+// The examples RE2's header (re2.h) documents.
+
+@test
+re2_h_full_and_partial_match_examples()
+    assert_eq(r2("^(?:h.*o)$", "hello"), "0,5")
+    assert_eq(r2("e", "hello"), "1,2")
+    assert_eq(g2("^(\\w+):(\\d+)$", "ruby:1234"), "ruby:1234|ruby|1234")
+    assert_eq(r2("^(\\w+):(\\d+)$", "ruby:1234a"), "none")
+    assert_eq(g2("(?i)(hello)", "HELLO"), "HELLO|HELLO")
+
+@test
+re2_h_replace_and_extract_examples()
+    assert_eq(Regex.compile("b+").unwrap().replace("yabba dabba doo", "d"), "yada dabba doo")
+    assert_eq(Regex.compile("b+").unwrap().replace_all("yabba dabba doo", "d"), "yada dada doo")
+    assert_eq(Regex.compile("(.*)@([^.]*)").unwrap().captures("boris@kremvax.ru").unwrap().expand("$2!$1"), "kremvax!boris")
+
+// ---------------------------------------------------------------------------------------------------
+// Linear time under RE2's syntax.
+
+@test
+nested_stars_against_a_long_failing_text_finish_with_captures()
+    val text = rx_re2_repeat("a", 3000)
+    assert(Regex.compile("((a*)*)*b").unwrap().captures(text).is_none())
+    assert(Regex.compile("(a|aa)*c").unwrap().captures(text).is_none())

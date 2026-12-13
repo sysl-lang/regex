@@ -1,0 +1,181 @@
+// Generates `sh/sysl/regex/ucd.sysl`: for every general category (`Lu`, `Nd`, …), every one-letter
+// category group (`L`, `N`, …) and every script (`Greek`, `Han`, …), the code points it holds as sorted,
+// disjoint inclusive ranges. The input is `UnicodeData.txt` and `Scripts.txt` of one Unicode version,
+// from https://www.unicode.org/Public/<version>/ucd/.
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.container.{Map, map}
+import sysl.fs.{read_text, write_text}
+import sysl.text.{StrBuilder, parse_int_base, str_builder}
+
+const CodeSpace: usize = 0x110000
+
+/** The tables being built: each one's name, its ranges flattened into pairs, and each name's index. */
+struct Tables
+    names: Buf[string]
+    ranges: Buf[Buf[u32]]
+    index: Map[string, usize]
+
+main(args: []string)
+    if args.len != 4
+        eprints("usage: unicode <unicode version> <ucd dir> <out.sysl>\n")
+        exit(2)
+
+    val gc = buf_filled(CodeSpace, "")
+    val sc = buf_filled(CodeSpace, "")
+
+    read_categories(gc, read_text(args[2] + "/UnicodeData.txt").unwrap())
+    read_scripts(sc, read_text(args[2] + "/Scripts.txt").unwrap())
+
+    val cats = distinct(gc)
+    val groups = buf[string]()
+
+    for c in cats
+        val g = c[0..<1]
+
+        if groups.len() == 0 || groups[groups.len() - 1] != g then groups.push(g)
+
+    val scripts = distinct(sc)
+    val t = Tables(buf(), buf(), map())
+
+    for name in cats do add_table(t, name)
+    for name in groups do add_table(t, name)
+    for name in scripts do add_table(t, name)
+
+    for cp in 0..<CodeSpace
+        if gc[cp].len > 0
+            extend(t, index_of(t, gc[cp]), u32(cp))
+            extend(t, index_of(t, gc[cp][0..<1]), u32(cp))
+
+        if sc[cp].len > 0 then extend(t, index_of(t, sc[cp]), u32(cp))
+
+    write_text(args[3], render(args[1], t)).unwrap()
+
+private hex(s: string) -> u32 = u32(parse_int_base(s.trim(), 16).unwrap())
+
+/** Each assigned code point's general category; the `First>`/`Last>` rows bound a range of one
+ * category. Unassigned code points (`Cn`) are left empty: RE2's classes do not name them.
+ */
+read_categories(gc: Buf[string], text: string)
+    var first: usize = 0
+
+    for line in text.lines()
+        if line.len == 0 then continue
+
+        val f = line.split(";")
+        val cp = usize(hex(f[0]))
+
+        if f[1].ends_with(", First>")
+            first = cp
+            continue
+
+        if f[1].ends_with(", Last>")
+            for c in first..<cp + 1 do gc[c] = f[2]
+        else
+            gc[cp] = f[2]
+
+/** Each code point's script, from `Scripts.txt` rows `lo..hi ; Name # comment`. */
+read_scripts(sc: Buf[string], text: string)
+    for whole in text.lines()
+        val line = whole.index_of("#") match
+            Some(k) -> whole[0..<k]
+            None -> whole
+
+        if line.trim().len == 0 then continue
+
+        val f = line.split(";")
+        val name = f[1].trim()
+        val range = f[0].trim()
+        val (lo, hi) = range.index_of("..") match
+            Some(k) -> (hex(range[0..<k]), hex(range[k + 2..<range.len]))
+            None -> (hex(range), hex(range))
+
+        for cp in usize(lo)..<usize(hi) + 1 do sc[cp] = name
+
+/** The non-empty values of `xs`, each once, ascending. */
+distinct(xs: Buf[string]) -> Buf[string]
+    val all = buf[string]()
+
+    for x in xs
+        if x.len > 0 then all.push(x)
+
+    all.sort_stable()
+
+    val out = buf[string]()
+
+    for x in all
+        if out.len() == 0 || out[out.len() - 1] != x then out.push(x)
+
+    out
+
+add_table(t: Tables, name: string)
+    t.index.put(name, t.names.len())
+    t.names.push(name)
+    t.ranges.push(buf[u32]())
+
+index_of(t: Tables, name: string) -> usize = t.index.get(name).unwrap()
+
+/** Adds `cp` to table `i`, growing its last range when `cp` follows it. */
+extend(t: Tables, i: usize, cp: u32)
+    val r = t.ranges[i]
+    val n = r.len()
+
+    if n > 0 && r[n - 1] + 1 == cp
+        r[n - 1] = cp
+    else
+        r.push(cp)
+        r.push(cp)
+
+render(version: string, t: Tables) -> string
+    var sb = str_builder()
+
+    sb.push("module sh.sysl.regex\n\n")
+    sb.push("// The Unicode tables behind `\\p{…}`: every general category, one-letter category group and\n")
+    sb.push(s"// script of the Unicode Character Database, version $version (`UnicodeData.txt`, `Scripts.txt`),\n")
+    sb.push("// as sorted, disjoint inclusive ranges. Not edited by hand: with the version's files from\n")
+    sb.push("// https://www.unicode.org/Public/<version>/ucd/ in a directory, run at the repository root\n")
+    sb.push("//\n")
+    sb.push(s"//   sysl run tools/unicode -- $version <ucd dir> sh/sysl/regex/ucd.sysl\n")
+    sb.push("//\n")
+    sb.push("// The data is Copyright (c) 1991-2026 Unicode, Inc., used under the Unicode License v3\n")
+    sb.push("// (`LICENSE-UNICODE`).\n\n")
+    sb.push("/** The version of the Unicode Character Database the `\\p{…}` classes are generated from. */\n")
+    sb.push(s"regex_unicode_version() -> string = \"$version\"\n\n")
+
+    val starts = buf[u32]()
+    val flat = buf[u32]()
+
+    starts.push(0)
+
+    for r in t.ranges
+        for x in r do flat.push(x)
+
+        starts.push(u32(flat.len() / 2))
+
+    sb.push("/** Table `t`'s ranges are pairs `rx_ucd_starts[t - 1] ..< rx_ucd_starts[t]` of `rx_ucd_ranges`. */\n")
+    emit(&sb, "rx_ucd_starts", starts)
+    sb.push("/** Every table's inclusive ranges, each a low and a high code point. */\n")
+    emit(&sb, "rx_ucd_ranges", flat)
+    sb.push("/** The table a `\\p{…}` name stands for (from 1), or `RegexUnset`. */\n")
+    sb.push("private[regex] rx_ucd_table(name: string) -> usize = name match\n")
+
+    for i in 0..<t.names.len()
+        sb.push(s"    \"${t.names[i]}\" -> ${i + 1}\n")
+
+    sb.push("    _ -> RegexUnset\n")
+    sb.finish()
+
+/** One table as a `val` array of `u32`: the first element carries the type, the rest are hexadecimal. */
+emit(sb: *StrBuilder, name: string, xs: Buf[u32])
+    sb.push(s"private[regex] val $name = [")
+
+    for i in 0..<xs.len()
+        if i == 0
+            sb.push(f"0x${xs[0]}%X")
+            sb.push("u32")
+        else
+            sb.push(",")
+            if i % 10 == 0 then sb.push("\n    ") else sb.push(" ")
+            sb.push(f"0x${xs[i]}%X")
+
+    sb.push("]\n\n")

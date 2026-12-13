@@ -3,7 +3,7 @@ module sh.sysl.regex.similar
 import sysl.buf.buf
 import sysl.text.{StrBuilder, str_builder}
 import sysl.unicode.to_lower
-import sh.sysl.regex.{RegexError, RegexReason, regex_compile_with, regex_default_flags, regex_subject}
+import sh.sysl.regex.{RegexError, RegexReason, regex_compile_with, regex_are_default_flags, regex_subject}
 
 // ISO `SIMILAR TO` (ISO/IEC 9075-2 §8.6), the SQL predicate, by translation into the ARE it stands
 // for. A database's `SIMILAR TO` is this module; everything else about matching is `sh.sysl.regex`.
@@ -101,6 +101,6 @@ private sim_literal(out: *StrBuilder, c: char)
 
 /** Whether all of `text` matches ISO `SIMILAR TO` pattern `pattern` with escape `escape`. */
 similar_to_match(text: string, pattern: string, escape: string) -> Result[bool, RegexError]
-    val re = regex_compile_with(similar_to_regex(pattern, escape)?, regex_default_flags())?
+    val re = regex_compile_with(similar_to_regex(pattern, escape)?, regex_are_default_flags())?
 
     Ok(re.is_match(regex_subject(text)))

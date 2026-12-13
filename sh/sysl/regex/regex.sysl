@@ -4,17 +4,23 @@ import sysl.buf.{Buf, buf, buf_filled}
 import sysl.text.{StrBuilder, char_from_u32, str_builder}
 import sysl.unicode.{Category, category, is_alpha, is_lower, is_space, is_upper, simple_fold, to_lower, to_upper}
 
-// Regular expressions in pure sysl, searched in linear time: PostgreSQL's advanced regular
-// expressions (ARE, PostgreSQL 17 §9.7.3) without back references and lookaround.
+// Regular expressions in pure sysl, searched in linear time: RE2's syntax (the default) and
+// PostgreSQL's advanced regular expressions (ARE, PostgreSQL 17 §9.7.3), both without back references
+// and lookaround.
 //
 // The pipeline has three layers so that more of each can be added beside what is here. A syntax
-// front end (`Syntax`; the ARE parser is the one written) builds a tree; the tree is compiled into one
-// program IR, a Thompson NFA of `RxInst` like RE2's `Prog`; and an engine runs the program. The engine
-// written is a breadth-first (Pike) simulation, so a search costs O(text × program) whatever the
-// pattern: no pattern backtracks. A bounded repetition `x{m,n}` is expanded into copies of `x`, and a program
-// that would pass `MaxRegexProgram` instructions is refused rather than built.
+// front end (`Syntax`: the RE2 parser and the ARE parser) builds a tree; the tree is compiled into one
+// program IR, a Thompson NFA of `RxInst` like RE2's `Prog`; and an engine runs the program. The
+// engines are breadth-first (Pike) simulations, so a search costs O(text × program) whatever the
+// pattern: no pattern backtracks. A bounded repetition `x{m,n}` is expanded into copies of `x`, and a
+// program that would pass `MaxRegexProgram` instructions is refused rather than built.
 //
-// Which match is found follows PostgreSQL: the match that starts earliest, and of those the longest
+// Under RE2's syntax the match is leftmost-first, as Perl and RE2 choose it: of the matches that start
+// earliest, the one the pattern's alternation order and quantifier greediness prefer. The Pike VM
+// keeps its threads in priority order, each carrying its capture slots, so the extent and the groups
+// come from one pass (`Regex.pike`). `RegexFlags.longest` asks for RE2's leftmost-longest instead.
+//
+// Under ARE the match follows PostgreSQL: the match that starts earliest, and of those the longest
 // when the pattern as a whole is greedy and the shortest when it is not (§9.7.3.5's rules for a
 // pattern's greediness). Groups are then placed within that match as PostgreSQL places them, by
 // dissecting it over a tree of the pattern's subexpressions (`RxDNode`, `Regex.dissect`). Text is
@@ -23,6 +29,9 @@ import sysl.unicode.{Category, category, is_alpha, is_lower, is_space, is_upper,
 
 /** The largest count a bound `{m,n}` may name (PostgreSQL's `DUPMAX`). */
 const MaxRegexRepeat: u32 = 255
+
+/** The largest count a bound may name under RE2's syntax (RE2's own limit). */
+const MaxRe2Repeat: u32 = 1000
 
 /** The most NFA instructions a compiled pattern may hold; a pattern needing more is refused as
  * `RegexReason.TooComplex`. Bounded repetitions are expanded, so this is what bounds `(x{255}){255}`.
@@ -55,6 +64,8 @@ private const RxWordBound: u8 = 5
 private const RxNotWordBound: u8 = 6
 private const RxWordStart: u8 = 7
 private const RxWordEnd: u8 = 8
+private const RxAsciiWordBound: u8 = 9
+private const RxAsciiNotWordBound: u8 = 10
 
 // Named character classes (`[[:alpha:]]`, `\d`, `\s`, `\w`).
 private const RxAlnum: u8 = 1
@@ -71,13 +82,20 @@ private const RxUpper: u8 = 11
 private const RxXdigit: u8 = 12
 private const RxWord: u8 = 13
 private const RxAscii: u8 = 14
+/** RE2's `\s`, `[\t\n\f\r ]`: POSIX's space without the vertical tab. */
+private const RxPerlSpace: u8 = 15
 
-/** The options a pattern is compiled under (PostgreSQL 17 Table 9.25), from a flags string and the
- * pattern's own embedded options.
+/** The options a pattern is compiled under: the syntax, and the options that a pattern's own flags
+ * (`(?i)` and the rest) may change.
  *
- * `dot_stops_nl` makes `.` and a negated bracket expression refuse a newline (flags `n`, `p`);
- * `anchors_at_nl` makes `^` and `$` match at line boundaries as well (flags `n`, `w`). `global` is the
- * `g` flag, which only the functions read.
+ * `icase` folds case (RE2's `i`, ARE's `i`). `dot_stops_nl` makes `.` refuse a newline (RE2's default,
+ * turned off by `s`); under ARE it also makes a negated bracket expression refuse one (flags `n`,
+ * `p`). `anchors_at_nl` makes `^` and `$` match at line boundaries as well (RE2's `m`, ARE's `n` and
+ * `w`). `ungreedy` swaps the greediness of every quantifier (RE2's `U`). `longest` asks RE2's syntax
+ * for leftmost-longest matching (RE2's `longest_match` option) in place of leftmost-first; ARE is
+ * always leftmost-longest. `literal` makes every character of the pattern ordinary (RE2's `literal`
+ * option, ARE's `q`). `expanded` (ARE's `x`) and `global` (ARE's `g`, which only the functions read)
+ * mean nothing under RE2's syntax.
  */
 struct RegexFlags derives Eq
     syntax: Syntax
@@ -87,25 +105,34 @@ struct RegexFlags derives Eq
     expanded: bool
     literal: bool
     global: bool
+    ungreedy: bool
+    longest: bool
 
 /** Which pattern language a pattern is written in. Each front end parses into the same tree and
- * program, so everything after the parser is shared. `Are` is PostgreSQL's advanced regular
- * expressions; RE2's syntax is the planned second front end and will become the default.
+ * program, so everything after the parser is shared. `Re2` is RE2's syntax
+ * (github.com/google/re2/wiki/Syntax), matched leftmost-first; `Are` is PostgreSQL's advanced regular
+ * expressions, matched leftmost-longest with PostgreSQL's placement of groups.
  */
-enum Syntax derives Eq
+enum Syntax
+    Re2
     Are
 
-/** The default options: ARE syntax, case-sensitive, not newline-sensitive, not expanded. */
-regex_default_flags() -> RegexFlags = RegexFlags(Syntax.Are, false, false, false, false, false, false)
+/** The default options: RE2's syntax, leftmost-first, case-sensitive, `.` refusing a newline, `^` and
+ * `$` at the text's ends only, as RE2's own defaults are.
+ */
+regex_default_flags() -> RegexFlags = RegexFlags(Syntax.Re2, false, true, false, false, false, false, false, false)
+
+/** ARE's default options: case-sensitive, not newline-sensitive, not expanded. */
+regex_are_default_flags() -> RegexFlags = RegexFlags(Syntax.Are, false, false, false, false, false, false, false, false)
 
 /** `flags` read as PostgreSQL's regular-expression flags string, each letter in turn, a later letter
  * overriding an earlier one: `c` and `i` case, `n` (and its synonym `m`), `p`, `s` and `w` newline
  * sensitivity, `x` and `t` expanded syntax, `q` a literal pattern, `g` every match. Any other letter
  * is `RegexReason.Flag` at its offset, and so are `b` and `e`, the basic and extended syntaxes, which
- * are not supported.
+ * are not supported. The syntax is always `Are`.
  */
-regex_flags(flags: string) -> Result[RegexFlags, RegexError]
-    var f = regex_default_flags()
+regex_are_flags(flags: string) -> Result[RegexFlags, RegexError]
+    var f = regex_are_default_flags()
     var at: usize = 0
 
     for c in flags.chars
@@ -119,7 +146,7 @@ regex_flags(flags: string) -> Result[RegexFlags, RegexError]
     Ok(f)
 
 /** Why a pattern, a flags string or a SIMILAR TO pattern was refused. */
-enum RegexReason derives Eq
+enum RegexReason
     /** An unknown letter in a flags string. */
     Flag
     /** An unclosed or empty bracket expression. */
@@ -148,6 +175,14 @@ enum RegexReason derives Eq
     Unsupported
     /** A SIMILAR TO escape longer than one character, or a pattern ending with its escape. */
     SimilarEscape
+    /** A named group `(?P<name>…)` or `(?<name>…)` whose name is empty, not closed, or holds a
+     * character other than an ASCII letter, digit or `_`.
+     */
+    GroupName
+    /** Two groups of one pattern with the same name. */
+    DuplicateGroupName
+    /** A repetition operator applied to a repetition (`a**`, the possessive `a*+`), which RE2 refuses. */
+    RepetitionOperator
 
     /** The reason as a stable snake_case word (`bad_repetition_count`), for a caller's own error codes. */
     name(self) -> string = self match
@@ -165,6 +200,9 @@ enum RegexReason derives Eq
         TooComplex -> "too_complex"
         Unsupported -> "unsupported"
         SimilarEscape -> "similar_escape"
+        GroupName -> "group_name"
+        DuplicateGroupName -> "duplicate_group_name"
+        RepetitionOperator -> "repetition_operator"
 
 /** A refusal: the reason, the code-point offset into the pattern (or flags string) where it was
  * found, and a message for a person.
@@ -203,25 +241,30 @@ private rx_option(f: *RegexFlags, c: char) -> bool
 
     true
 
-/** One bracket expression: inclusive code-point ranges and named classes (each possibly negated, as
- * `\D` inside brackets is), the whole possibly negated. `nl_stop` is set on a negated set compiled
- * newline-sensitively, which then refuses a newline whatever its items say.
+/** One bracket expression: inclusive code-point ranges, named classes and Unicode property tables
+ * (each of the last two possibly negated, as `\D` or `\P{Greek}` inside brackets is), the whole
+ * possibly negated. `nl_stop` is set on a negated set compiled newline-sensitively under ARE, which
+ * then refuses a newline whatever its items say; `icase` is whether the set was written where case
+ * folds.
  */
 struct RxClass
     los: Buf[u32]
     his: Buf[u32]
     named: Buf[u8]
     named_neg: Buf[bool]
+    tables: Buf[usize]
+    tables_neg: Buf[bool]
     negated: bool
     nl_stop: bool
+    icase: bool
 
     /** Whether `c` is in the set; under `icase` a character is in it when either of its cases is. */
-    has(self, c: char, icase: bool) -> bool
+    has(self, c: char) -> bool
         if self.nl_stop && c == '\n' then return false
 
         var hit = self.items_have(c)
 
-        if !hit && icase
+        if !hit && self.icase
             hit = self.items_have(to_lower(c)) || self.items_have(to_upper(c)) || self.items_have(simple_fold(c))
 
         hit != self.negated
@@ -235,9 +278,31 @@ struct RxClass
         for i in 0..<self.named.len()
             if rx_named(self.named[i], c) != self.named_neg[i] then return true
 
+        for i in 0..<self.tables.len()
+            if rx_ucd_has(self.tables[i], u) != self.tables_neg[i] then return true
+
         false
 
-private rx_class(negated: bool) -> RxClass = RxClass(buf[u32](), buf[u32](), buf[u8](), buf[bool](), negated, false)
+private rx_class(negated: bool, icase: bool) -> RxClass =
+    RxClass(buf[u32](), buf[u32](), buf[u8](), buf[bool](), buf[usize](), buf[bool](), negated, false, icase)
+
+/** Whether code point `u` is in Unicode property table `t` (`rx_ucd_table`), by binary search over
+ * the table's sorted, disjoint ranges; table 0 is `Any`, every code point.
+ */
+private rx_ucd_has(t: usize, u: u32) -> bool
+    if t == 0 then return true
+
+    var lo = usize(rx_ucd_starts[t - 1])
+    var hi = usize(rx_ucd_starts[t])
+
+    while lo < hi
+        val mid = (lo + hi) / 2
+
+        if u < rx_ucd_ranges[2 * mid] then hi = mid
+        else if u > rx_ucd_ranges[2 * mid + 1] then lo = mid + 1
+        else return true
+
+    false
 
 /** Whether `c` is in named class `kind`. Letters, case and spaces are Unicode's; digits and hex
  * digits are ASCII's, as the C library's `iswdigit` and `iswxdigit` are.
@@ -269,6 +334,9 @@ private rx_is_digit(c: char) -> bool = c >= '0' && c <= '9'
 
 private rx_is_word(c: char) -> bool = c == '_' || is_alpha(c) || rx_is_digit(c)
 
+/** Whether `c` is an ASCII word character, `[0-9A-Za-z_]`, what RE2's `\w` and `\b` see. */
+private rx_is_ascii_word(c: char) -> bool = c == '_' || rx_is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+
 private rx_graph(c: char) -> bool = category(c) match
     Category.Cc | Category.Cn | Category.Cs | Category.Zs | Category.Zl | Category.Zp -> false
     _ -> true
@@ -291,14 +359,17 @@ private rx_class_named(name: string) -> u8 = name match
     "ascii" -> RxAscii
     _ -> 0
 
-/** A node of a parsed pattern. Children are indexes into the parser's node list, and a
+/** A node of a parsed pattern. `RxNLit` is a literal compiled under the pattern-wide `icase`, `RxNFold`
+ * one written where case folds (RE2's scoped `(?i)`), and `RxNDot`'s `nl` is whether it matches a
+ * newline. Children are indexes into the parser's node list, and a
  * concatenation's or alternation's children are a run of its `kids` list. A repetition's `exact` is
  * whether it was written `{m}`, which takes its operand's greediness rather than its own.
  */
 enum RxNode
     RxNEmpty
     RxNLit(c: char)
-    RxNDot
+    RxNFold(c: char)
+    RxNDot(nl: bool)
     RxNSet(set: usize)
     RxNAssert(kind: u8)
     RxNGroup(child: usize, cap: usize)
@@ -342,16 +413,19 @@ struct RxDNode
     short: bool
 
 /** What a backslash escape stands for: a character (`kind` 0), a named class (1, `cls`, negated when
- * `neg`) or an assertion (2, `cls` the assertion kind).
+ * `neg`; under RE2's syntax the ASCII class of that name), an assertion (2, `cls` the assertion kind)
+ * or a Unicode property table (3, `table`, negated when `neg`).
  */
 private struct RxEsc
     kind: u8
     c: char
     cls: u8
     neg: bool
+    table: usize
 
-/** A compiled pattern. `groups` is how many capturing subexpressions it has; `greedy` is whether the
- * pattern as a whole prefers the longest match. When it has groups, `dnodes` is its dissection tree
+/** A compiled pattern. `groups` is how many capturing subexpressions it has, and `names` each one's
+ * name (index 0, the whole match, and an unnamed group `None`); `greedy` is whether the pattern as a
+ * whole prefers the longest match. Under ARE, when it has groups, `dnodes` is its dissection tree
  * (rooted at `droot`, alternations' branches in `dkids`) and `preds` lists, for each instruction
  * `pc`, the instructions that reach it without consuming, from `preds_at[pc]` to `preds_at[pc + 1]`.
  */
@@ -366,17 +440,33 @@ struct Regex
     droot: usize
     preds_at: Buf[usize]
     preds: Buf[usize]
+    names: Buf[Option[string]]
 
     /** The first match in `subject` that starts at code point `from` or later, or `None`. Assertions
      * see the whole subject, so `^` does not match at `from` unless a line starts there.
      */
     find(self, subject: RegexSubject, from: usize) -> Option[RegexMatch] = self.search(subject, from, true)
 
-    /** `pattern` compiled under the PostgreSQL flags string `flags` (`regex_compile`). */
-    compile(pattern: string, flags: string) -> Result[Regex, RegexError] = regex_compile(pattern, flags)
+    /** `pattern` in RE2's syntax under RE2's default options (`regex_compile`). */
+    compile(pattern: string) -> Result[Regex, RegexError] = regex_compile(pattern)
+
+    /** `pattern` as a PostgreSQL ARE under the PostgreSQL flags string `flags` (`regex_compile_are`). */
+    compile_are(pattern: string, flags: string) -> Result[Regex, RegexError] = regex_compile_are(pattern, flags)
 
     /** `pattern` compiled under `flags` (`regex_compile_with`). */
     compile_with(pattern: string, flags: RegexFlags) -> Result[Regex, RegexError] = regex_compile_with(pattern, flags)
+
+    /** Each group's name, index `k` for group `k`: `None` for group 0 (the whole match) and for a group
+     * without one.
+     */
+    group_names(self) -> Buf[Option[string]] = self.names
+
+    /** The number of group `name`, or `None` where no group has that name. */
+    group_index(self, name: string) -> Option[usize]
+        for k in 0..<self.names.len()
+            if self.names[k] == Some(name) then return Some(k)
+
+        None
 
     /** Whether `text` has a match anywhere. */
     is_match(self, text: string) -> bool = self.search(regex_subject(text), 0, false).is_some()
@@ -399,12 +489,14 @@ struct Regex
     captures_at(self, text: string, at: usize) -> Option[Captures]
         val subject = regex_subject(text)
 
-        self.search(subject, rx_char_at(subject, at), true).map(m -> Captures(subject, m))
+        self.search(subject, rx_char_at(subject, at), true).map(m -> Captures(subject, m, self.names, self.flags.syntax))
 
     /** Every match in `text`, left to right (`Matches`). */
     find_all(self, text: string) -> Matches = Matches(self, regex_subject(text), 0, false)
 
-    /** `text` with its first match replaced by `replacement`, expanded as `regex_expand` does. */
+    /** `text` with its first match replaced by `replacement`: under RE2's syntax expanded as
+     * `regex_expand_re2` does (`$1`, `${name}`, `$$`), under ARE as `regex_expand` does (`\1`, `\&`).
+     */
     replace(self, text: string, replacement: string) -> string = self.replace_n(text, replacement, false)
 
     /** `text` with every match replaced by `replacement`, matches found as `find_all` finds them. */
@@ -425,7 +517,7 @@ struct Regex
                 Some(m) -> m
 
             sb.push(subject.slice(copied, m.start))
-            sb.push(regex_expand(m, subject, replacement))
+            sb.push(rx_expand(m, subject, replacement, self.names, self.flags.syntax))
             copied = m.end
             from = if m.end == m.start then m.end + 1 else m.end
 
@@ -472,6 +564,8 @@ struct Regex
      * and the pattern has subexpressions, and otherwise hold only the extent.
      */
     private search(self, subject: RegexSubject, from: usize, caps: bool) -> Option[RegexMatch]
+        if self.flags.syntax == Syntax.Re2 then return self.pike(subject, from, caps)
+
         val n = subject.chars.len()
         if from > n then return None
 
@@ -527,6 +621,122 @@ struct Regex
             self.dissect(subject, &sc, self.droot, best_s, best_e, &slots)
 
         Some(RegexMatch(best_s, best_e, slots))
+
+    /** The first match at code point `from` or later under RE2's semantics, by a Pike VM whose
+     * threads run in priority order, each carrying its own capture slots (all of them when `caps`,
+     * otherwise only the extent's). Leftmost-first: a thread reaching the match instruction ends every
+     * thread below it in priority, and a later match by a thread above it replaces it. Leftmost-longest
+     * (`flags.longest`): a match replaces the one held when it starts earlier, or starts as early and
+     * ends later. Either way no new thread starts once a match is held.
+     */
+    private pike(self, subject: RegexSubject, from: usize, caps: bool) -> Option[RegexMatch]
+        val n = subject.chars.len()
+        if from > n then return None
+
+        val size = self.prog.len()
+        val width = if caps then 2 * (self.groups + 1) else 2
+        val longest = self.flags.longest
+        var cur = rx_threads(size, width)
+        var next = rx_threads(size, width)
+        var stack = buf[usize]()
+        var work = buf_filled(width, RegexUnset)
+        var best = buf_filled(width, RegexUnset)
+        var matched = false
+        var pos = from
+
+        loop
+            if !matched
+                for k in 0..<width
+                    work[k] = RegexUnset
+
+                self.add_thread(&cur, &stack, &work, 0, pos, subject)
+
+            if matched && cur.list.dense.len() == 0 then break
+
+            for i in 0..<cur.list.dense.len()
+                val pc = cur.list.dense[i]
+                val row = cur.list.sparse[pc] * width
+
+                if self.prog[pc] == RxMatch
+                    val s = cur.caps[row]
+
+                    if !longest || !matched || s < best[0] || (s == best[0] && pos > best[1])
+                        for k in 0..<width
+                            best[k] = cur.caps[row + k]
+
+                        best[1] = pos
+                        matched = true
+
+                    if !longest then break
+                else if pos < n && self.step(self.prog[pc], subject.chars[pos])
+                    if longest && matched && cur.caps[row] > best[0] then continue
+
+                    for k in 0..<width
+                        work[k] = cur.caps[row + k]
+
+                    self.add_thread(&next, &stack, &work, pc + 1, pos + 1, subject)
+
+            if pos >= n then break
+
+            val t = cur
+            cur = next
+            next = t
+            next.list.clear()
+            pos += 1
+
+        if !matched then return None
+
+        if width < 2 * (self.groups + 1)
+            var slots = buf_filled(2 * (self.groups + 1), RegexUnset)
+            slots[0] = best[0]
+            slots[1] = best[1]
+            return Some(RegexMatch(best[0], best[1], slots))
+
+        Some(RegexMatch(best[0], best[1], best))
+
+    /** Adds `pc0` and everything it reaches without consuming, at code point `pos`, to `threads`, in
+     * priority order (a split's preferred branch first), each state with the capture slots it is
+     * reached with; a state already present keeps the slots it has. `work` holds the slots as the walk
+     * goes and is restored as it backs out: the stack holds states to visit and, for each `RxSave`
+     * passed, a restore entry (`RegexUnset`, the slot, its old value).
+     */
+    private add_thread(self, threads: *RxThreads, stack: *Buf[usize], work: *Buf[usize], pc0: usize, pos: usize, subject: RegexSubject)
+        val width = threads.width
+        stack.push(pc0)
+
+        while stack.len() > 0
+            val pc = stack.pop().unwrap()
+
+            if pc == RegexUnset
+                val old = stack.pop().unwrap()
+                val slot = stack.pop().unwrap()
+                work[slot] = old
+                continue
+
+            if threads.list.has(pc) then continue
+
+            threads.list.insert(pc)
+
+            val row = threads.list.sparse[pc] * width
+
+            self.prog[pc] match
+                RxJmp(x) -> stack.push(x)
+                RxSplit(x, y) ->
+                    stack.push(y)
+                    stack.push(x)
+                RxSave(k) ->
+                    if k < width
+                        stack.push(k)
+                        stack.push(work[k])
+                        stack.push(RegexUnset)
+                        work[k] = pos
+
+                    stack.push(pc + 1)
+                RxAssert(k) ->
+                    if rx_assert(k, subject, pos) then stack.push(pc + 1)
+                _ ->
+                    for k in 0..<width
+                        threads.caps[row + k] = work[k]
 
     /** Whether `subject` has a match anywhere. */
     is_match(self, subject: RegexSubject) -> bool = self.search(subject, 0, false).is_some()
@@ -739,7 +949,7 @@ struct Regex
         RxChar(x) -> c == x
         RxFold(x) -> simple_fold(c) == x
         RxDot(nl) -> nl || c != '\n'
-        RxSet(k) -> self.sets[k].has(c, self.flags.icase)
+        RxSet(k) -> self.sets[k].has(c)
         _ -> false
 
     /** Adds `pc` and everything reachable from it without consuming, at code point `pos`, to `list`,
@@ -809,13 +1019,27 @@ private struct RxList
 
 private rx_list(size: usize) -> RxList = RxList(buf[usize](), buf_filled(size + 1, usize(0)), buf[usize]())
 
+/** The Pike VM's thread list: the states in priority order, and `width` capture slots for each, the
+ * state at dense index `i` owning `caps[i * width ..< (i + 1) * width]`.
+ */
+private struct RxThreads
+    list: RxList
+    caps: Buf[usize]
+    width: usize
+
+private rx_threads(size: usize, width: usize) -> RxThreads = RxThreads(rx_list(size), buf_filled((size + 1) * width, RegexUnset), width)
+
 /** Whether assertion `kind` holds at code point `pos` of `subject`. */
 private rx_assert(kind: u8, subject: RegexSubject, pos: usize) -> bool
     val n = subject.chars.len()
     val before = pos > 0 && rx_is_word(subject.chars[pos - 1])
     val after = pos < n && rx_is_word(subject.chars[pos])
+    val ascii_before = pos > 0 && rx_is_ascii_word(subject.chars[pos - 1])
+    val ascii_after = pos < n && rx_is_ascii_word(subject.chars[pos])
 
     kind match
+        RxAsciiWordBound -> ascii_before != ascii_after
+        RxAsciiNotWordBound -> ascii_before == ascii_after
         RxBolText -> pos == 0
         RxEolText -> pos == n
         RxBolLine -> pos == 0 || subject.chars[pos - 1] == '\n'
@@ -876,8 +1100,11 @@ struct RegexMatch
 
         Some(subject.slice(self.slots[2 * k], self.slots[2 * k + 1]))
 
-/** `pattern` compiled under the flags string `flags` (`regex_flags`). */
-regex_compile(pattern: string, flags: string) -> Result[Regex, RegexError] = regex_compile_with(pattern, regex_flags(flags)?)
+/** `pattern` in RE2's syntax under RE2's default options (`regex_default_flags`). */
+regex_compile(pattern: string) -> Result[Regex, RegexError] = regex_compile_with(pattern, regex_default_flags())
+
+/** `pattern` as a PostgreSQL ARE under the PostgreSQL flags string `flags` (`regex_are_flags`). */
+regex_compile_are(pattern: string, flags: string) -> Result[Regex, RegexError] = regex_compile_with(pattern, regex_are_flags(flags)?)
 
 /** `pattern` compiled under `flags`. An invalid pattern is a `RegexError` whose `reason` names what is
  * wrong and whose `offset` is the code point of the pattern where the parser stood (0 for
@@ -889,12 +1116,15 @@ regex_compile_with(pattern: string, flags: RegexFlags) -> Result[Regex, RegexErr
     for c in pattern.chars
         pat.push(c)
 
-    var b = RxBuilder(pat, 0, flags, buf[RxNode](), buf[usize](), buf[RxClass](), 0, buf[RxInst](), buf[u8](), buf[RxDNode](), buf[usize](), RegexUnset)
+    val names = buf[Option[string]]()
+    names.push(None)
+
+    var b = RxBuilder(pat, 0, flags, buf[RxNode](), buf[usize](), buf[RxClass](), 0, buf[RxInst](), buf[u8](), buf[RxDNode](), buf[usize](), RegexUnset, names)
 
     b.compile() match
         Ok(greedy) ->
-            val (preds_at, preds) = rx_preds(b.prog, b.groups > 0)
-            Ok(Regex(b.prog, b.sets, b.groups, greedy, b.flags, b.dnodes, b.dkids, b.droot, preds_at, preds))
+            val (preds_at, preds) = rx_preds(b.prog, b.groups > 0 && flags.syntax == Syntax.Are)
+            Ok(Regex(b.prog, b.sets, b.groups, greedy, if flags.syntax == Syntax.Re2 then flags else b.flags, b.dnodes, b.dkids, b.droot, preds_at, preds, b.names))
         Err(e) -> Err(RegexError(e.reason, if e.reason == RegexReason.TooComplex then 0 else b.at, e.message))
 
 /** For each instruction of `prog`, the instructions that reach it without consuming, as a run of the
@@ -957,6 +1187,8 @@ struct Span derives Eq
 struct Captures
     subject: RegexSubject
     m: RegexMatch
+    names: Buf[Option[string]]
+    syntax: Syntax
 
     /** The byte offset where the whole match starts. */
     start(self) -> usize = self.subject.offsets[self.m.start]
@@ -984,8 +1216,24 @@ struct Captures
 
         Some(Span(self.subject.offsets[self.m.slots[2 * k]], self.subject.offsets[self.m.slots[2 * k + 1]]))
 
-    /** `replacement` with `\1`..`\9`, `\&` and `\\` filled from this match (`regex_expand`). */
-    expand(self, replacement: string) -> string = regex_expand(self.m, self.subject, replacement)
+    /** The text group `name` matched, `None` where it took no part or no group has that name. */
+    name(self, name: string) -> Option[string]
+        for k in 0..<self.names.len()
+            if self.names[k] == Some(name) then return self.group(k)
+
+        None
+
+    /** The byte extent of group `name`, `None` where it took no part or no group has that name. */
+    name_span(self, name: string) -> Option[Span]
+        for k in 0..<self.names.len()
+            if self.names[k] == Some(name) then return self.group_span(k)
+
+        None
+
+    /** `replacement` filled from this match: under RE2's syntax `$1`, `${1}`, `${name}` and `$$`
+     * (`regex_expand_re2`), under ARE `\1`..`\9`, `\&` and `\\` (`regex_expand`).
+     */
+    expand(self, replacement: string) -> string = rx_expand(self.m, self.subject, replacement, self.names, self.syntax)
 
 /** Every match of a pattern in a text, left to right, as `Regex.find_all` makes it: after a match the
  * next search starts where it ended, and after an empty match one code point further, so the walk
@@ -1043,6 +1291,7 @@ private struct RxBuilder
     dnodes: Buf[RxDNode]
     dkids: Buf[usize]
     droot: usize
+    names: Buf[Option[string]]
 
     more(self) -> bool = self.at < self.pat.len()
 
@@ -1109,14 +1358,15 @@ private struct RxBuilder
      * is greedy.
      */
     compile(*self) -> Result[bool, RegexError]
-        val root = self.parse_pattern()?
+        val re2 = self.flags.syntax == Syntax.Re2
+        val root = if re2 then self.parse_re2()? else self.parse_pattern()?
 
         // A node's children come before it in `nodes`, so one pass in order sees them first.
         for n in 0..<self.nodes.len()
             self.fl.push(self.flags_of(n))
 
         self.prog.push(RxSave(0))
-        self.droot = self.emit(root, self.groups > 0)?
+        self.droot = self.emit(root, self.groups > 0 && !re2)?
         self.prog.push(RxSave(1))
         self.prog.push(RxMatch)
 
@@ -1280,7 +1530,7 @@ private struct RxBuilder
 
                 self.at += 1
                 Ok((self.node(RxNGroup(child, cap)), true))
-            '.' -> Ok((self.node(RxNDot), true))
+            '.' -> Ok((self.node(RxNDot(!self.flags.dot_stops_nl)), true))
             '[' ->
                 val set = self.parse_bracket()?
                 Ok((self.node(RxNSet(set)), true))
@@ -1290,7 +1540,7 @@ private struct RxBuilder
                 if e.kind == 0 then return Ok((self.node(RxNLit(e.c)), true))
                 if e.kind == 2 then return Ok((self.node(RxNAssert(e.cls)), false))
 
-                var set = rx_class(e.neg)
+                var set = rx_class(e.neg, self.flags.icase)
                 set.named.push(e.cls)
                 set.named_neg.push(false)
                 set.nl_stop = e.neg && self.flags.dot_stops_nl
@@ -1307,7 +1557,7 @@ private struct RxBuilder
 
     /** A bracket expression, its `[` already read; the set's index. */
     parse_bracket(*self) -> Result[usize, RegexError]
-        var set = rx_class(false)
+        var set = rx_class(false, self.flags.icase)
 
         if self.more() && self.peek() == '^'
             set.negated = true
@@ -1433,7 +1683,7 @@ private struct RxBuilder
 
         val alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || rx_is_digit(c)
 
-        if !alnum then return Ok(RxEsc(0, c, 0, false))
+        if !alnum then return Ok(RxEsc(0, c, 0, false, 0))
 
         c match
             'a' -> Ok(rx_esc_char('\u{7}'))
@@ -1464,12 +1714,12 @@ private struct RxBuilder
                     k += 1
 
                 self.code_point(v)
-            'd' -> Ok(RxEsc(1, '\u{0}', RxDigit, false))
-            's' -> Ok(RxEsc(1, '\u{0}', RxSpace, false))
-            'w' -> Ok(RxEsc(1, '\u{0}', RxWord, false))
-            'D' -> Ok(RxEsc(1, '\u{0}', RxDigit, true))
-            'S' -> Ok(RxEsc(1, '\u{0}', RxSpace, true))
-            'W' -> Ok(RxEsc(1, '\u{0}', RxWord, true))
+            'd' -> Ok(rx_esc_class(RxDigit, false))
+            's' -> Ok(rx_esc_class(RxSpace, false))
+            'w' -> Ok(rx_esc_class(RxWord, false))
+            'D' -> Ok(rx_esc_class(RxDigit, true))
+            'S' -> Ok(rx_esc_class(RxSpace, true))
+            'W' -> Ok(rx_esc_class(RxWord, true))
             'A' -> self.constraint(in_bracket, RxBolText)
             'Z' -> self.constraint(in_bracket, RxEolText)
             'm' -> self.constraint(in_bracket, RxWordStart)
@@ -1484,7 +1734,7 @@ private struct RxBuilder
     constraint(self, in_bracket: bool, kind: u8) -> Result[RxEsc, RegexError]
         if in_bracket then return rx_fail(RegexReason.Escape, "a constraint escape cannot appear in brackets")
 
-        Ok(RxEsc(2, '\u{0}', kind, false))
+        Ok(RxEsc(2, '\u{0}', kind, false, 0))
 
     code_point(self, v: u32) -> Result[RxEsc, RegexError] = char_from_u32(v) match
         Some(c) -> Ok(rx_esc_char(c))
@@ -1503,6 +1753,524 @@ private struct RxBuilder
         if k < least then return rx_fail(RegexReason.Escape, "a hexadecimal escape has too few digits")
 
         Ok(v)
+
+    /** A whole pattern in RE2's syntax (github.com/google/re2/wiki/Syntax). The options a pattern's
+     * flags change last to the end of the group they appear in; the pattern-wide options are restored
+     * once it is parsed.
+     */
+    parse_re2(*self) -> Result[usize, RegexError]
+        val base = self.flags
+
+        if self.flags.literal
+            val items = buf[usize]()
+
+            while self.more()
+                val c = self.peek()
+                self.at += 1
+                items.push(self.re2_lit(c))
+
+            return Ok(self.sequence(items, false))
+
+        val root = self.re2_alt(0)?
+
+        if self.more() then return rx_fail(RegexReason.Parentheses, "a ')' has no matching '('")
+
+        self.flags = base
+        Ok(root)
+
+    /** A literal under the options in force: folding case when `icase` is. */
+    re2_lit(*self, c: char) -> usize = self.node(if self.flags.icase then RxNFold(c) else RxNLit(c))
+
+    re2_alt(*self, depth: usize) -> Result[usize, RegexError]
+        if depth > MaxRegexDepth then return rx_fail(RegexReason.TooComplex, "parentheses nest too deeply")
+
+        val branches = buf[usize]()
+        branches.push(self.re2_branch(depth)?)
+
+        while self.more() && self.peek() == '|'
+            self.at += 1
+            branches.push(self.re2_branch(depth)?)
+
+        Ok(self.sequence(branches, true))
+
+    re2_branch(*self, depth: usize) -> Result[usize, RegexError]
+        val items = buf[usize]()
+
+        loop
+            if !self.more() || self.peek() == '|' || self.peek() == ')' then break
+
+            var atom = RegexUnset
+            var quantifiable = true
+
+            if self.looking_at("\\Q")
+                // Everything up to `\E` (or the end) is literal; a quantifier after it repeats its last
+                // character, as in Perl.
+                self.at += 2
+                atom = RegexUnset
+
+                while self.more() && !self.looking_at("\\E")
+                    if atom != RegexUnset then items.push(atom)
+
+                    val c = self.peek()
+                    self.at += 1
+                    atom = self.re2_lit(c)
+
+                if self.more() then self.at += 2
+
+                if atom == RegexUnset then continue
+            else if self.re2_flag_group()?
+                atom = self.node(RxNEmpty)
+                quantifiable = false
+            else
+                atom = self.re2_atom(depth)?
+
+            if self.re2_at_quantifier()
+                if !quantifiable then return rx_fail(RegexReason.QuantifierOperand, "a repetition operator follows nothing it can repeat")
+
+                val q = self.re2_quantifier(atom)?
+
+                if self.re2_at_quantifier() then return rx_fail(RegexReason.RepetitionOperator, "a repetition operator follows a repetition")
+
+                items.push(q)
+            else
+                items.push(atom)
+
+        Ok(self.sequence(items, false))
+
+    /** Whether a repetition operator starts here: `*`, `+`, `?`, or a `{` that opens a well-formed
+     * bound `{n}`, `{n,}` or `{n,m}` (any other `{` is a literal).
+     */
+    re2_at_quantifier(self) -> bool
+        if !self.more() then return false
+
+        val c = self.peek()
+
+        c == '*' || c == '+' || c == '?' || (c == '{' && self.re2_brace())
+
+    /** Whether a well-formed bound starts at the `{` under the cursor. */
+    re2_brace(self) -> bool
+        var k: usize = 1
+
+        if !rx_is_digit(self.peek_at(k)) then return false
+
+        while rx_is_digit(self.peek_at(k))
+            k += 1
+
+        if self.peek_at(k) == ','
+            k += 1
+
+            while rx_is_digit(self.peek_at(k))
+                k += 1
+
+        self.peek_at(k) == '}'
+
+    re2_quantifier(*self, atom: usize) -> Result[usize, RegexError]
+        val c = self.peek()
+        self.at += 1
+
+        var min: u32 = 0
+        var max: u32 = RxUnbounded
+        var exact = false
+
+        if c == '+'
+            min = 1
+        else if c == '?'
+            max = 1
+        else if c == '{'
+            min = self.re2_count()?
+
+            if self.peek() == ','
+                self.at += 1
+                max = if rx_is_digit(self.peek()) then self.re2_count()? else RxUnbounded
+            else
+                max = min
+                exact = true
+
+            self.at += 1
+
+            if max != RxUnbounded && min > max then return rx_fail(RegexReason.BadRepetitionCount, "a bound's minimum exceeds its maximum")
+
+        var lazy = false
+
+        if self.more() && self.peek() == '?'
+            self.at += 1
+            lazy = true
+
+        Ok(self.node(RxNRep(atom, min, max, lazy == self.flags.ungreedy, exact)))
+
+    /** A bound's count: decimal digits naming at most `MaxRe2Repeat`. */
+    re2_count(*self) -> Result[u32, RegexError]
+        var v: u32 = 0
+
+        while rx_is_digit(self.peek())
+            if v <= MaxRe2Repeat then v = v * 10 + (u32(self.peek()) - 0x30)
+
+            self.at += 1
+
+        if v > MaxRe2Repeat then return rx_fail(RegexReason.BadRepetitionCount, "a bound's count exceeds 1000")
+
+        Ok(v)
+
+    /** Reads a flags-only group `(?flags)` if one starts here, applying it to the options in force;
+     * whether it did. A `(?flags:` group is left for `re2_atom`.
+     */
+    re2_flag_group(*self) -> Result[bool, RegexError]
+        if !self.looking_at("(?") then return Ok(false)
+
+        var k: usize = 2
+
+        while self.peek_at(k) == '-' || (self.peek_at(k) >= 'a' && self.peek_at(k) <= 'z') || (self.peek_at(k) >= 'A' && self.peek_at(k) <= 'Z')
+            k += 1
+
+        if self.peek_at(k) != ')' || k == 2 then return Ok(false)
+
+        self.at += 2
+        self.re2_flags(')')?
+        Ok(true)
+
+    /** Applies the flag letters under the cursor (`i`, `m`, `s`, `U`, those after a `-` turned off) to
+     * the options in force, up to and past `close`.
+     */
+    re2_flags(*self, close: char) -> Result[unit, RegexError]
+        var on = true
+        var any = false
+        var dash = false
+
+        loop
+            if !self.more() then return rx_fail(RegexReason.Parentheses, "a '(' has no matching ')'")
+
+            val c = self.peek()
+            self.at += 1
+
+            if c == close
+                if !any then return rx_fail(RegexReason.EmbeddedOption, "a flag group names no flag")
+                return Ok(())
+
+            if c == '-'
+                if dash then return rx_fail(RegexReason.EmbeddedOption, "a flag group has two '-'")
+
+                dash = true
+                on = false
+                any = false
+                continue
+
+            c match
+                'i' -> self.flags.icase = on
+                'm' -> self.flags.anchors_at_nl = on
+                's' -> self.flags.dot_stops_nl = !on
+                'U' -> self.flags.ungreedy = on
+                _ -> return rx_fail(RegexReason.EmbeddedOption, s"'$c' is not a flag")
+
+            any = true
+
+    /** One atom under RE2's syntax and whether a repetition operator may follow it. */
+    re2_atom(*self, depth: usize) -> Result[usize, RegexError]
+        val c = self.peek()
+        self.at += 1
+
+        c match
+            '(' -> self.re2_group(depth)
+            '.' -> Ok(self.node(RxNDot(!self.flags.dot_stops_nl)))
+            '[' ->
+                val set = self.re2_bracket()?
+                Ok(self.node(RxNSet(set)))
+            '\\' ->
+                val e = self.re2_escape(false)?
+
+                if e.kind == 0 then return Ok(self.re2_lit(e.c))
+                if e.kind == 2 then return Ok(self.node(RxNAssert(e.cls)))
+
+                var set = rx_class(false, self.flags.icase)
+                self.re2_add_item(&set, e)
+                self.sets.push(set)
+                Ok(self.node(RxNSet(self.sets.len() - 1)))
+            '^' -> Ok(self.node(RxNAssert(if self.flags.anchors_at_nl then RxBolLine else RxBolText)))
+            '$' -> Ok(self.node(RxNAssert(if self.flags.anchors_at_nl then RxEolLine else RxEolText)))
+            '*' | '+' | '?' -> rx_fail(RegexReason.QuantifierOperand, s"'$c' follows nothing it can repeat")
+            '{' ->
+                self.at -= 1
+
+                if self.re2_brace() then return rx_fail(RegexReason.QuantifierOperand, "a bound follows nothing it can repeat")
+
+                self.at += 1
+                Ok(self.re2_lit('{'))
+            _ -> Ok(self.re2_lit(c))
+
+    /** A group, its `(` already read: capturing, named (`(?P<name>…)`, `(?<name>…)`), non-capturing
+     * (`(?:…)`) or with flags (`(?i:…)`). The options it changes end with it.
+     */
+    re2_group(*self, depth: usize) -> Result[usize, RegexError]
+        val saved = self.flags
+        var cap: usize = 0
+
+        if self.peek() == '?'
+            val a = self.peek_at(1)
+            val b = self.peek_at(2)
+
+            if a == '=' || a == '!' || (a == '<' && (b == '=' || b == '!'))
+                return rx_fail(RegexReason.Unsupported, "lookaround assertions are not supported")
+            else if a == 'P' && (b == '=' || b == '>')
+                return rx_fail(RegexReason.Unsupported, "named back references are not supported")
+            else if (a == 'P' && b == '<') || a == '<'
+                self.at += if a == 'P' then 3 else 2
+                val name = self.re2_group_name()?
+
+                for k in 0..<self.names.len()
+                    if self.names[k] == Some(name) then return rx_fail(RegexReason.DuplicateGroupName, s"two groups are named '$name'")
+
+                self.groups += 1
+                cap = self.groups
+                self.names.push(Some(name))
+            else if a == ':'
+                self.at += 2
+            else
+                self.at += 1
+                self.re2_flags(':')?
+        else
+            self.groups += 1
+            cap = self.groups
+            self.names.push(None)
+
+        val child = self.re2_alt(depth + 1)?
+
+        if !self.more() || self.peek() != ')' then return rx_fail(RegexReason.Parentheses, "a '(' has no matching ')'")
+
+        self.at += 1
+        self.flags = saved
+        Ok(self.node(RxNGroup(child, cap)))
+
+    /** A group's name up to and past its `>`: one or more ASCII letters, digits and `_`. */
+    re2_group_name(*self) -> Result[string, RegexError]
+        var sb = str_builder()
+        var len: usize = 0
+
+        loop
+            if !self.more() then return rx_fail(RegexReason.GroupName, "a group's name is not closed by '>'")
+
+            val c = self.peek()
+            self.at += 1
+
+            if c == '>' then break
+
+            if !rx_is_ascii_word(c) then return rx_fail(RegexReason.GroupName, s"'$c' cannot appear in a group's name")
+
+            sb.push(s"$c")
+            len += 1
+
+        if len == 0 then return rx_fail(RegexReason.GroupName, "a group's name is empty")
+
+        Ok(sb.finish())
+
+    /** Adds a class escape (an ASCII Perl class or a Unicode table) to `set`. */
+    re2_add_item(self, set: *RxClass, e: RxEsc)
+        if e.kind == 1
+            rx_add_ranges(set, rx_ascii_class(e.cls), e.neg)
+        else
+            set.tables.push(e.table)
+            set.tables_neg.push(e.neg)
+
+    /** A character class under RE2's syntax, its `[` already read; the set's index. A `]` or `-` first
+     * is literal, as is a `-` last; `[:name:]` and `[:^name:]` are RE2's ASCII classes.
+     */
+    re2_bracket(*self) -> Result[usize, RegexError]
+        var set = rx_class(false, self.flags.icase)
+
+        if self.peek() == '^'
+            set.negated = true
+            self.at += 1
+
+        var first = true
+
+        loop
+            if !self.more() then return rx_fail(RegexReason.Brackets, "a '[' has no matching ']'")
+
+            val c = self.peek()
+
+            if c == ']' && !first
+                self.at += 1
+                break
+
+            first = false
+
+            if c == '[' && self.peek_at(1) == ':' && self.re2_posix_close() != 0
+                val close = self.re2_posix_close()
+                var neg = false
+                var sb = str_builder()
+                self.at += 2
+
+                if self.peek() == '^'
+                    neg = true
+                    self.at += 1
+
+                while self.at < close
+                    sb.push(s"${self.peek()}")
+                    self.at += 1
+
+                self.at += 2
+
+                val name = sb.finish()
+                val kind = rx_class_named(name)
+
+                if kind == 0 then return rx_fail(RegexReason.Class, s"'[:$name:]' is not a character class")
+
+                rx_add_ranges(&set, rx_ascii_class(kind), neg)
+                continue
+
+            var lo = c
+
+            if c == '\\'
+                self.at += 1
+                val e = self.re2_escape(true)?
+
+                if e.kind != 0
+                    if self.peek() == '-' && self.peek_at(1) != ']' && self.at + 1 < self.pat.len()
+                        return rx_fail(RegexReason.Range, "a class escape cannot start a range")
+
+                    self.re2_add_item(&set, e)
+                    continue
+
+                lo = e.c
+            else
+                self.at += 1
+
+            var hi = lo
+
+            if self.peek() == '-' && self.at + 1 < self.pat.len() && self.peek_at(1) != ']'
+                self.at += 1
+
+                if self.peek() == '\\'
+                    self.at += 1
+                    val e = self.re2_escape(true)?
+
+                    if e.kind != 0 then return rx_fail(RegexReason.Range, "a class escape cannot end a range")
+
+                    hi = e.c
+                else
+                    hi = self.peek()
+                    self.at += 1
+
+                if u32(hi) < u32(lo) then return rx_fail(RegexReason.Range, "a range's end precedes its start")
+
+            set.los.push(u32(lo))
+            set.his.push(u32(hi))
+
+        self.sets.push(set)
+        Ok(self.sets.len() - 1)
+
+    /** Where the `:]` closing a `[:` under the cursor stands, or 0 when none does before the class
+     * ends; the name between holds only letters and a leading `^`.
+     */
+    re2_posix_close(self) -> usize
+        var k = self.at + 2
+
+        while k + 1 < self.pat.len()
+            val c = self.pat[k]
+
+            if c == ':' && self.pat[k + 1] == ']' then return k
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c == '^' && k == self.at + 2)) then return 0
+
+            k += 1
+
+        0
+
+    /** A backslash escape under RE2's syntax, the backslash already read. Any ASCII punctuation after
+     * a backslash is itself; letters and digits mean what RE2 gives them, and any other is refused.
+     */
+    re2_escape(*self, in_bracket: bool) -> Result[RxEsc, RegexError]
+        if !self.more() then return rx_fail(RegexReason.Escape, "the pattern ends with '\\'")
+
+        val c = self.peek()
+        self.at += 1
+
+        val u = u32(c)
+        val alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || rx_is_digit(c)
+
+        if u < 0x80 && !alnum then return Ok(rx_esc_char(c))
+
+        c match
+            'a' -> Ok(rx_esc_char('\u{7}'))
+            'f' -> Ok(rx_esc_char('\u{c}'))
+            't' -> Ok(rx_esc_char('\t'))
+            'n' -> Ok(rx_esc_char('\n'))
+            'r' -> Ok(rx_esc_char('\r'))
+            'v' -> Ok(rx_esc_char('\u{b}'))
+            '0' -> self.re2_octal(u - 0x30, 2)
+            '1' | '2' | '3' | '4' | '5' | '6' | '7' ->
+                if self.peek() < '0' || self.peek() > '7' then return rx_fail(RegexReason.Unsupported, "back references are not supported")
+
+                self.re2_octal(u - 0x30, 2)
+            '8' | '9' -> rx_fail(RegexReason.Unsupported, "back references are not supported")
+            'x' ->
+                if self.peek() == '{'
+                    self.at += 1
+                    val v = self.hex(1, 8)?
+
+                    if self.peek() != '}' then return rx_fail(RegexReason.Escape, "a '\\x{' escape is not closed by '}'")
+
+                    self.at += 1
+                    self.code_point(v)
+                else
+                    self.code_point(self.hex(2, 2)?)
+            'd' -> Ok(rx_esc_class(RxDigit, false))
+            's' -> Ok(rx_esc_class(RxPerlSpace, false))
+            'w' -> Ok(rx_esc_class(RxWord, false))
+            'D' -> Ok(rx_esc_class(RxDigit, true))
+            'S' -> Ok(rx_esc_class(RxPerlSpace, true))
+            'W' -> Ok(rx_esc_class(RxWord, true))
+            'p' -> self.re2_unicode(false)
+            'P' -> self.re2_unicode(true)
+            'A' -> self.constraint(in_bracket, RxBolText)
+            'z' -> self.constraint(in_bracket, RxEolText)
+            'b' -> self.constraint(in_bracket, RxAsciiWordBound)
+            'B' -> self.constraint(in_bracket, RxAsciiNotWordBound)
+            'C' -> rx_fail(RegexReason.Unsupported, "'\\C', any byte, is not supported: text is matched by code point")
+            _ -> rx_fail(RegexReason.Escape, s"'\\$c' is not a valid escape")
+
+    /** An octal escape: `v` its first digit's value, then up to `more` further octal digits. */
+    re2_octal(*self, v0: u32, more: usize) -> Result[RxEsc, RegexError]
+        var v = v0
+        var k: usize = 0
+
+        while k < more && self.peek() >= '0' && self.peek() <= '7'
+            v = v * 8 + (u32(self.peek()) - 0x30)
+            self.at += 1
+            k += 1
+
+        self.code_point(v)
+
+    /** A Unicode class escape after `\p` or `\P` (`neg`): a one-letter general category (`\pL`) or a
+     * braced name (`\p{Greek}`, `\p{Lu}`, `\p{Any}`), a `^` after the brace negating it again.
+     */
+    re2_unicode(*self, neg0: bool) -> Result[RxEsc, RegexError]
+        if !self.more() then return rx_fail(RegexReason.Escape, "'\\p' needs a class name")
+
+        var neg = neg0
+        var sb = str_builder()
+
+        if self.peek() == '{'
+            self.at += 1
+
+            if self.peek() == '^'
+                neg = !neg
+                self.at += 1
+
+            while self.more() && self.peek() != '}'
+                sb.push(s"${self.peek()}")
+                self.at += 1
+
+            if !self.more() then return rx_fail(RegexReason.Escape, "a '\\p{' class is not closed by '}'")
+
+            self.at += 1
+        else
+            sb.push(s"${self.peek()}")
+            self.at += 1
+
+        val name = sb.finish()
+        val table = if name == "Any" then 0 else rx_ucd_table(name)
+
+        if table == RegexUnset then return rx_fail(RegexReason.Class, s"'$name' is not a Unicode class")
+
+        Ok(RxEsc(3, '\u{0}', 0, neg, table))
 
     /** PostgreSQL's flags for node `n` (its `subre` flags), its children's already in `fl`: the
      * greediness it prefers (`RxLonger` or `RxShorter`, from its first quantified atom, §9.7.3.5),
@@ -1556,8 +2324,9 @@ private struct RxBuilder
 
         self.nodes[n] match
             RxNEmpty -> ()
-            RxNLit(c) -> self.prog.push(if self.flags.icase then RxFold(simple_fold(c)) else RxChar(c))
-            RxNDot -> self.prog.push(RxDot(!self.flags.dot_stops_nl))
+            RxNLit(c) -> self.prog.push(if self.flags.icase && self.flags.syntax == Syntax.Are then RxFold(simple_fold(c)) else RxChar(c))
+            RxNFold(c) -> self.prog.push(RxFold(simple_fold(c)))
+            RxNDot(nl) -> self.prog.push(RxDot(nl))
             RxNSet(k) -> self.prog.push(RxSet(k))
             RxNAssert(k) -> self.prog.push(RxAssert(k))
             RxNGroup(child, cap) ->
@@ -1719,7 +2488,68 @@ end RxBuilder
 /** PostgreSQL's `UP`: the flags a node passes to its parent, a clash of greediness becoming `RxMixed`. */
 private rx_up(f: u8) -> u8 = (f & ~RxPrefs) | (if f & RxPrefs == RxPrefs then RxMixed else 0)
 
-private rx_esc_char(c: char) -> RxEsc = RxEsc(0, c, 0, false)
+private rx_esc_char(c: char) -> RxEsc = RxEsc(0, c, 0, false, 0)
+
+private rx_esc_class(cls: u8, neg: bool) -> RxEsc = RxEsc(1, '\u{0}', cls, neg, 0)
+
+/** The ASCII class RE2 names by `kind` (`\d`, `[[:alpha:]]`), as inclusive ranges flattened into pairs,
+ * ascending; empty for a kind RE2 does not name.
+ */
+private rx_ascii_class(kind: u8) -> Buf[u32]
+    val r = buf[u32]()
+
+    kind match
+        RxAlnum -> rx_push_ranges(r, [0x30u32, 0x39, 0x41, 0x5a, 0x61, 0x7a])
+        RxAlpha -> rx_push_ranges(r, [0x41u32, 0x5a, 0x61, 0x7a])
+        RxAscii -> rx_push_ranges(r, [0x0u32, 0x7f])
+        RxBlank -> rx_push_ranges(r, [0x9u32, 0x9, 0x20, 0x20])
+        RxCntrl -> rx_push_ranges(r, [0x0u32, 0x1f, 0x7f, 0x7f])
+        RxDigit -> rx_push_ranges(r, [0x30u32, 0x39])
+        RxGraph -> rx_push_ranges(r, [0x21u32, 0x7e])
+        RxLower -> rx_push_ranges(r, [0x61u32, 0x7a])
+        RxPrint -> rx_push_ranges(r, [0x20u32, 0x7e])
+        RxPunct -> rx_push_ranges(r, [0x21u32, 0x2f, 0x3a, 0x40, 0x5b, 0x60, 0x7b, 0x7e])
+        RxSpace -> rx_push_ranges(r, [0x9u32, 0xd, 0x20, 0x20])
+        RxPerlSpace -> rx_push_ranges(r, [0x9u32, 0xa, 0xc, 0xd, 0x20, 0x20])
+        RxUpper -> rx_push_ranges(r, [0x41u32, 0x5a])
+        RxWord -> rx_push_ranges(r, [0x30u32, 0x39, 0x41, 0x5a, 0x5f, 0x5f, 0x61, 0x7a])
+        RxXdigit -> rx_push_ranges(r, [0x30u32, 0x39, 0x41, 0x46, 0x61, 0x66])
+        _ -> ()
+
+    r
+
+private rx_push_ranges(r: Buf[u32], xs: []u32)
+    for x in xs
+        r.push(x)
+
+/** Adds ranges `r` (ascending, disjoint, flattened into pairs) to `set`, or their complement in the
+ * code space when `neg`.
+ */
+private rx_add_ranges(set: *RxClass, r: Buf[u32], neg: bool)
+    if !neg
+        var i: usize = 0
+
+        while i < r.len()
+            set.los.push(r[i])
+            set.his.push(r[i + 1])
+            i += 2
+
+        return
+
+    var next: u32 = 0
+    var i: usize = 0
+
+    while i < r.len()
+        if r[i] > next
+            set.los.push(next)
+            set.his.push(r[i] - 1)
+
+        next = r[i + 1] + 1
+        i += 2
+
+    if next <= 0x10ffff
+        set.los.push(next)
+        set.his.push(0x10ffff)
 
 /** The value of hexadecimal digit `c`, or 16 when it is not one. */
 private rx_hex_value(c: char) -> u32
@@ -1730,6 +2560,88 @@ private rx_hex_value(c: char) -> u32
     if u >= 0x41 && u <= 0x46 then return u - 0x41 + 10
 
     16
+
+/** `replacement` filled from match `m` in the reference form of `syntax`. */
+private rx_expand(m: RegexMatch, subject: RegexSubject, replacement: string, names: Buf[Option[string]], syntax: Syntax) -> string =
+    if syntax == Syntax.Re2 then regex_expand_re2(m, subject, replacement, names) else regex_expand(m, subject, replacement)
+
+/** `replacement` with its references filled from match `m` of `subject`, as Go's RE2-based `regexp`
+ * writes them: `$n` (the longest run of digits after `$`) and `${n}` become what group `n` matched,
+ * `${name}` what the group of that name matched (nothing where it took no part or does not exist),
+ * `$$` one `$`; any other `$`, and a `${` without its `}`, stays as written. `names` are the pattern's
+ * group names (`Regex.group_names`).
+ */
+regex_expand_re2(m: RegexMatch, subject: RegexSubject, replacement: string, names: Buf[Option[string]]) -> string
+    val cs = buf[char]()
+
+    for c in replacement.chars
+        cs.push(c)
+
+    var sb = str_builder()
+    var i: usize = 0
+
+    while i < cs.len()
+        val c = cs[i]
+
+        if c != '$' || i + 1 >= cs.len()
+            sb.push(s"$c")
+            i += 1
+            continue
+
+        val d = cs[i + 1]
+
+        if d == '$'
+            sb.push("$")
+            i += 2
+        else if rx_is_digit(d)
+            var k: usize = 0
+            var j = i + 1
+
+            while j < cs.len() && rx_is_digit(cs[j])
+                k = if k > 100000 then k else k * 10 + usize(u32(cs[j]) - 0x30)
+                j += 1
+
+            sb.push(m.group(subject, k).unwrap_or(""))
+            i = j
+        else if d == '{'
+            var j = i + 2
+            var name = str_builder()
+
+            while j < cs.len() && cs[j] != '}'
+                name.push(s"${cs[j]}")
+                j += 1
+
+            if j >= cs.len()
+                sb.push("$")
+                i += 1
+                continue
+
+            sb.push(rx_reference(m, subject, name.finish(), names))
+            i = j + 1
+        else
+            sb.push("$")
+            i += 1
+
+    sb.finish()
+
+/** What reference `name` of a `${…}` names: a group by number when it is all digits, else by name. */
+private rx_reference(m: RegexMatch, subject: RegexSubject, name: string, names: Buf[Option[string]]) -> string
+    var k: usize = 0
+    var digits = name.len > 0
+
+    for c in name.chars
+        if !rx_is_digit(c)
+            digits = false
+            break
+
+        k = if k > 100000 then k else k * 10 + usize(u32(c) - 0x30)
+
+    if digits then return m.group(subject, k).unwrap_or("")
+
+    for g in 0..<names.len()
+        if names[g] == Some(name) then return m.group(subject, g).unwrap_or("")
+
+    ""
 
 /** `replacement` with its references filled from match `m` of `subject`, as `regexp_replace` writes
  * it: `\1` to `\9` become what that subexpression matched (nothing where it took no part or does not

@@ -13,7 +13,7 @@ import sysl.text.{StrBuilder, str_builder}
 /** `p` under `flags` searched in `text` from 0: "s,e" in code points, "none", or the error's reason
  * and offset.
  */
-private rx_run(p: string, flags: string, text: string) -> string = regex_compile(p, flags) match
+private rx_run(p: string, flags: string, text: string) -> string = regex_compile_are(p, flags) match
     Err(e) -> s"${e.reason.name()}@${e.offset}"
     Ok(re) -> re.find(regex_subject(text), 0) match
         Some(m) -> s"${m.start},${m.end}"
@@ -21,7 +21,7 @@ private rx_run(p: string, flags: string, text: string) -> string = regex_compile
 
 /** The match's subexpressions' texts, joined by `|`, `-` for one that took no part. */
 private rx_groups(p: string, flags: string, text: string) -> string
-    val re = regex_compile(p, flags).unwrap()
+    val re = regex_compile_are(p, flags).unwrap()
     val subj = regex_subject(text)
 
     re.find(subj, 0) match
@@ -37,7 +37,7 @@ private rx_groups(p: string, flags: string, text: string) -> string
             sb.finish()
 
 /** Just the error reason of compiling `p` with no flags, or "ok". */
-private rx_reason(p: string) -> string = regex_compile(p, "") match
+private rx_reason(p: string) -> string = regex_compile_are(p, "") match
     Err(e) -> e.reason.name()
     Ok(_) -> "ok"
 
@@ -524,7 +524,7 @@ private rt_property(seed: u64, patterns: usize, depth: usize)
         var sb = str_builder()
         val root = g.expr(&sb, depth)
         val pattern = sb.finish()
-        val re = regex_compile(pattern, "").unwrap()
+        val re = regex_compile_are(pattern, "").unwrap()
 
         assert_eq(re.groups, g.groups)
 
@@ -554,6 +554,79 @@ random_nested_patterns_agree_with_the_backtracking_reference()
 @test
 random_deep_patterns_agree_with_the_backtracking_reference()
     rt_property(0x5e9e_0003, 120, 4)
+
+// The same generated patterns read as RE2's syntax, where each means what it means in an ARE. Leftmost-
+// first is the reference's first way to match from the earliest start that has one, its groups as that
+// way leaves them; leftmost-longest is the longest way from that start, its groups those of the first
+// way in priority order that ends there.
+
+/** What the reference expects under RE2's semantics: "none", or "s,e" and the slots. */
+private rt_expect_re2(rf: RtRef, root: usize, groups: usize, longest: bool) -> (string, Buf[usize])
+    val nslots = 2 * (groups + 1)
+
+    for s in 0..rf.text.len()
+        val rs = rf.results(root, s, buf_filled(nslots, RegexUnset))
+
+        if rs.len() > 0
+            var pick: usize = 0
+
+            if longest
+                for i in 0..<rs.len()
+                    if rs[i].end > rs[pick].end then pick = i
+
+            val c = rt_copy(rs[pick].caps)
+            c[0] = s
+            c[1] = rs[pick].end
+            return (s"$s,${rs[pick].end}", c)
+
+    ("none", buf[usize]())
+
+private rt_re2_property(seed: u64, patterns: usize, depth: usize, longest: bool)
+    var g = RtGen(buf[RtNode](), 0, rng(seed, 7))
+    var flags = regex_default_flags()
+    flags.longest = longest
+
+    for _ in 0..<patterns
+        g.nodes.clear()
+        g.groups = 0
+
+        var sb = str_builder()
+        val root = g.expr(&sb, depth)
+        val pattern = sb.finish()
+        val re = regex_compile_with(pattern, flags).unwrap()
+
+        assert_eq(re.groups, g.groups)
+
+        for _ in 0..<6
+            val len = usize(g.r.below(7))
+            val text = rt_text(&g.r, len)
+            val subj = regex_subject(text)
+            val rf = RtRef(g.nodes, subj.chars, g.groups)
+            val (want, slots) = rt_expect_re2(rf, root, g.groups, longest)
+
+            re.find(subj, 0) match
+                None -> assert_eq("none", want, s"/$pattern/ on '$text'")
+                Some(m) ->
+                    assert_eq(s"${m.start},${m.end}", want, s"/$pattern/ on '$text'")
+
+                    for k in 0..<slots.len()
+                        assert_eq(m.slots[k], slots[k], s"/$pattern/ on '$text', slot $k")
+
+@test
+random_flat_re2_patterns_match_leftmost_first_as_the_backtracking_reference()
+    rt_re2_property(0x5e9e_0011, 400, 2, false)
+
+@test
+random_nested_re2_patterns_match_leftmost_first_as_the_backtracking_reference()
+    rt_re2_property(0x5e9e_0012, 300, 3, false)
+
+@test
+random_deep_re2_patterns_match_leftmost_first_as_the_backtracking_reference()
+    rt_re2_property(0x5e9e_0013, 150, 4, false)
+
+@test
+random_re2_patterns_match_leftmost_longest_under_the_longest_option()
+    rt_re2_property(0x5e9e_0014, 300, 3, true)
 
 // ---------------------------------------------------------------------------------------------------
 // PostgreSQL's documented examples (PostgreSQL 17 §9.7.3).
@@ -606,7 +679,7 @@ the_dot_matches_one_code_point_not_one_byte()
 @test
 match_positions_map_to_byte_offsets_through_the_subject()
     val subj = regex_subject("héllo")
-    val m = regex_compile("l+", "").unwrap().find(subj, 0).unwrap()
+    val m = regex_compile_are("l+", "").unwrap().find(subj, 0).unwrap()
 
     assert_eq(m.start, 2)
     assert_eq(m.end, 4)
@@ -906,12 +979,12 @@ a_group_in_an_untaken_branch_takes_no_part()
 
 @test
 a_non_capturing_group_counts_no_subexpression()
-    assert_eq(regex_compile("(?:a)(b)", "").unwrap().groups, 1)
+    assert_eq(regex_compile_are("(?:a)(b)", "").unwrap().groups, 1)
     assert_eq(rx_groups("(?:a)(b)", "", "ab"), "ab|b")
 
 @test
 a_search_from_an_offset_starts_there()
-    val re = regex_compile("a", "").unwrap()
+    val re = regex_compile_are("a", "").unwrap()
     val subj = regex_subject("abca")
 
     assert_eq(re.find(subj, 1).unwrap().start, 3)
@@ -920,14 +993,14 @@ a_search_from_an_offset_starts_there()
 
 @test
 a_search_from_the_end_finds_an_empty_match_there()
-    val m = regex_compile("x*", "").unwrap().find(regex_subject("ab"), 2).unwrap()
+    val m = regex_compile_are("x*", "").unwrap().find(regex_subject("ab"), 2).unwrap()
 
     assert_eq(m.start, 2)
     assert_eq(m.end, 2)
 
 @test
 an_anchor_sees_the_whole_text_from_an_offset()
-    assert(regex_compile("^b", "").unwrap().find(regex_subject("ab"), 1).is_none())
+    assert(regex_compile_are("^b", "").unwrap().find(regex_subject("ab"), 1).is_none())
 
 // ---------------------------------------------------------------------------------------------------
 // Anchors, constraints and newline sensitivity.
@@ -1015,10 +1088,10 @@ a_later_flag_overrides_an_earlier_one()
 
 @test
 the_g_flag_is_reported_and_changes_no_match()
-    val f = regex_flags("g").unwrap()
+    val f = regex_are_flags("g").unwrap()
 
     assert(f.global)
-    assert(!regex_flags("i").unwrap().global)
+    assert(!regex_are_flags("i").unwrap().global)
     assert_eq(rx_run("a", "g", "ba"), "1,2")
 
 @test
@@ -1033,7 +1106,7 @@ the_basic_and_extended_syntaxes_are_flag_errors()
 
 @test
 the_empty_flags_string_is_the_defaults()
-    assert(regex_flags("").unwrap() == regex_default_flags())
+    assert(regex_are_flags("").unwrap() == regex_are_default_flags())
 
 @test
 expanded_syntax_ignores_white_space_and_comments()
@@ -1074,7 +1147,7 @@ comments_are_ignored_anywhere()
 
 @test
 a_replacement_fills_in_subexpressions_and_the_whole_match()
-    val re = regex_compile("(a)(b)?(c)", "").unwrap()
+    val re = regex_compile_are("(a)(b)?(c)", "").unwrap()
     val subj = regex_subject("xacy")
     val m = re.find(subj, 0).unwrap()
 
@@ -1226,7 +1299,7 @@ parentheses_nested_too_deeply_are_refused_as_too_complex()
 
 @test
 an_error_carries_a_message()
-    val e = regex_compile("[", "").unwrap_err()
+    val e = regex_compile_are("[", "").unwrap_err()
 
     assert(e.message.len > 0)
     assert(e.reason == RegexReason.Brackets)
@@ -1234,10 +1307,10 @@ an_error_carries_a_message()
 
 @test
 an_error_offset_is_where_the_parser_stood()
-    assert_eq(regex_compile("ab\\q", "").unwrap_err().offset, 4)
-    assert_eq(regex_compile("ab)", "").unwrap_err().offset, 2)
-    assert_eq(regex_compile("é(?=x)", "").unwrap_err().reason, RegexReason.Unsupported)
-    assert_eq(regex_compile("((a{255}){255}){255}", "").unwrap_err().offset, 0)
+    assert_eq(regex_compile_are("ab\\q", "").unwrap_err().offset, 4)
+    assert_eq(regex_compile_are("ab)", "").unwrap_err().offset, 2)
+    assert_eq(regex_compile_are("é(?=x)", "").unwrap_err().reason, RegexReason.Unsupported)
+    assert_eq(regex_compile_are("((a{255}){255}){255}", "").unwrap_err().offset, 0)
 
 @test
 every_reason_has_its_name()
@@ -1285,7 +1358,7 @@ dissecting_a_repetition_whose_every_iteration_looks_to_the_end_finishes()
 // ---------------------------------------------------------------------------------------------------
 // The string API: byte offsets, iteration, replacement and splitting.
 
-private re(p: string) -> Regex = Regex.compile(p, "").unwrap()
+private re(p: string) -> Regex = Regex.compile_are(p, "").unwrap()
 
 private spans(r: Regex, text: string) -> string
     var sb = str_builder()
@@ -1297,10 +1370,10 @@ private spans(r: Regex, text: string) -> string
 
 @test
 compile_answers_a_regex_or_an_error()
-    assert(Regex.compile("a+", "i").is_ok())
-    assert_eq(Regex.compile("a(", "").unwrap_err().reason, RegexReason.Parentheses)
-    assert_eq(Regex.compile("a", "z").unwrap_err().reason, RegexReason.Flag)
-    assert(Regex.compile_with("a", regex_default_flags()).unwrap().is_match("a"))
+    assert(Regex.compile_are("a+", "i").is_ok())
+    assert_eq(Regex.compile_are("a(", "").unwrap_err().reason, RegexReason.Parentheses)
+    assert_eq(Regex.compile_are("a", "z").unwrap_err().reason, RegexReason.Flag)
+    assert(Regex.compile_with("a", regex_are_default_flags()).unwrap().is_match("a"))
 
 @test
 is_match_searches_anywhere()
