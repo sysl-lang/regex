@@ -216,6 +216,8 @@ a_similar_substring_middle_is_the_longest_whatever_is_inside_it()
     assert_eq(rx_sub("aaaa", "#\"(a|aa)#\"%", "#"), "<aa>")
     assert_eq(rx_sub("aaaa", "#\"a{1,3}#\"%", "#"), "<aaa>")
     assert_eq(rx_sub("aaaa", "%#\"a{2}#\"a*", "#"), "<aa>")
+    // A `?` after a quantifier, which the translation lets through, does not make the middle short.
+    assert_eq(rx_sub("aaa", "#\"a+?#\"%", "#"), "<aaa>")
 
 @test
 a_bar_in_a_similar_substring_stays_in_its_part()
