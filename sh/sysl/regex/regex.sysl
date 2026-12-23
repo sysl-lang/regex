@@ -173,8 +173,12 @@ enum RegexReason
     TooComplex
     /** A back reference or a lookaround constraint, which a linear-time engine does not offer. */
     Unsupported
-    /** A SIMILAR TO escape longer than one character, or a pattern ending with its escape. */
+    /** A SIMILAR TO escape longer than one character (or, for a substring, absent), or a pattern ending
+     * with its escape.
+     */
     SimilarEscape
+    /** A SIMILAR substring pattern without exactly two separators (the escape followed by `"`). */
+    SimilarSeparator
     /** A named group `(?P<name>…)` or `(?<name>…)` whose name is empty, not closed, or holds a
      * character other than an ASCII letter, digit or `_`.
      */
@@ -200,6 +204,7 @@ enum RegexReason
         TooComplex -> "too_complex"
         Unsupported -> "unsupported"
         SimilarEscape -> "similar_escape"
+        SimilarSeparator -> "similar_separator"
         GroupName -> "group_name"
         DuplicateGroupName -> "duplicate_group_name"
         RepetitionOperator -> "repetition_operator"

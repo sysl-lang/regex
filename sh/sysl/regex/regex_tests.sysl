@@ -1316,6 +1316,7 @@ an_error_offset_is_where_the_parser_stood()
 every_reason_has_its_name()
     assert_eq(RegexReason.Flag.name(), "flag")
     assert_eq(RegexReason.SimilarEscape.name(), "similar_escape")
+    assert_eq(RegexReason.SimilarSeparator.name(), "similar_separator")
     assert_eq(RegexReason.BadRepetitionCount.name(), "bad_repetition_count")
 
 // ---------------------------------------------------------------------------------------------------

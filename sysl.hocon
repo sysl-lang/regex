@@ -3,15 +3,15 @@
 // This is the block a consumer writes to reach it:
 //
 //     dependencies {
-//       regex { git = "github.com/sysl-lang/regex", version = "0.2.0" }
+//       regex { git = "github.com/sysl-lang/regex", version = "0.3.0" }
 //     }
 //
 // The coordinate names the package, `regex`; the modules a program imports are `sh.sysl.regex` and,
-// for SQL's `SIMILAR TO`, `sh.sysl.regex.similar`.
+// for SQL's `SIMILAR TO` and `SUBSTRING … SIMILAR`, `sh.sysl.regex.similar`.
 
 package {
   name    = "regex"
-  version = "0.2.0"
+  version = "0.3.0"
 
   // The compiler it was written and tested against.
   sysl = "0.20.0"

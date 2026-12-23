@@ -3,10 +3,11 @@ module sh.sysl.regex.similar
 import sysl.buf.buf
 import sysl.text.{StrBuilder, str_builder}
 import sysl.unicode.to_lower
-import sh.sysl.regex.{RegexError, RegexReason, regex_compile_with, regex_are_default_flags, regex_subject}
+import sh.sysl.regex.{Regex, RegexError, RegexReason, Span, regex_compile_with, regex_are_default_flags, regex_subject}
 
-// ISO `SIMILAR TO` (ISO/IEC 9075-2 §8.6), the SQL predicate, by translation into the ARE it stands
-// for. A database's `SIMILAR TO` is this module; everything else about matching is `sh.sysl.regex`.
+// ISO SQL's regular expressions (ISO/IEC 9075-2 §8.6): the predicate `SIMILAR TO` and the function
+// `SUBSTRING(text SIMILAR pattern ESCAPE escape)`, by translation into the ARE each stands for. A
+// database's `SIMILAR TO` is this module; everything else about matching is `sh.sysl.regex`.
 
 /** The ARE an ISO `SIMILAR TO` pattern stands for, matching the whole text.
  *
@@ -15,15 +16,43 @@ import sh.sysl.regex.{RegexError, RegexReason, regex_compile_with, regex_are_def
  * characters. `escape` is empty for none or one character, which makes the character after it
  * ordinary. ISO's upper-case class names (`[:ALPHA:]`, `[:WHITESPACE:]`) are accepted beside the
  * lower-case ones. An escape of more than one character, or a pattern ending with its escape, is
- * `RegexReason.SimilarEscape`; a pattern the translation leaves invalid is refused when it is compiled.
+ * `RegexReason.SimilarEscape`. Unbalanced parentheses, an unclosed bracket expression and `(?`, which
+ * ISO's syntax does not have, are refused here, at their offset in `pattern`; anything else the
+ * translation leaves invalid is refused when it is compiled.
  */
-similar_to_regex(pattern: string, escape: string) -> Result[string, RegexError]
+similar_to_regex(pattern: string, escape: string) -> Result[string, RegexError] = sim_translate(pattern, escape, false)
+
+/** The ARE that answers `SUBSTRING(text SIMILAR pattern ESCAPE escape)`: it matches the whole text,
+ * and its one group is the answer.
+ *
+ * The escape followed by `"` is a separator, and `pattern` holds exactly two, which divide it into
+ * three patterns, each as `similar_to_regex` reads it and any of them empty. Each stands alone: a `|`
+ * reaches no further than its own part, and parentheses and bracket expressions close within the part
+ * that opens them. The pattern is read from the left, so the `"` after an escaped escape is an
+ * ordinary character, and with `"` itself as the escape every separator is `""`.
+ *
+ * The parts share the text as SQL:2003 and later say (§6.32 General Rule 6 in SQL:2016), which is also
+ * what PostgreSQL does: the first takes the shortest beginning of the text that lets the rest match,
+ * then the third the shortest end, so the middle takes the longest stretch left between them.
+ * (SQL:1999 asked for the shortest middle; this does not.) PostgreSQL also accepts one separator or
+ * none, and an absent escape; the standard does not, and neither does this.
+ *
+ * Any other number of separators is `RegexReason.SimilarSeparator`. An escape that is not exactly one
+ * character is `RegexReason.SimilarEscape`, as is a pattern ending with its escape.
+ */
+similar_substring_regex(pattern: string, escape: string) -> Result[string, RegexError] = sim_translate(pattern, escape, true)
+
+/** The ARE for `pattern`: divided at its separators when `split`, and otherwise a single pattern in
+ * which the escape makes `"` ordinary like any other character.
+ */
+private sim_translate(pattern: string, escape: string, split: bool) -> Result[string, RegexError]
     val esc = buf[char]()
 
     for c in escape.chars
         esc.push(c)
 
     if esc.len() > 1 then return Err(RegexError(RegexReason.SimilarEscape, 1, "a similar-to escape is one character"))
+    if split && esc.len() == 0 then return Err(RegexError(RegexReason.SimilarEscape, 0, "a similar-to substring needs an escape character"))
 
     val cs = buf[char]()
 
@@ -33,19 +62,36 @@ similar_to_regex(pattern: string, escape: string) -> Result[string, RegexError]
     var out = str_builder()
     out.push("^(?:")
 
-    var escaped = false
+    // The offsets of the parentheses still open in this part.
+    val opens = buf[usize]()
+    var separators = 0
     var in_bracket = false
+    var bracket_open: usize = 0
     var bracket_start: usize = 0
     var i: usize = 0
 
     while i < cs.len()
         val c = cs[i]
 
-        if escaped
-            sim_literal(&out, c)
-            escaped = false
-        else if esc.len() == 1 && c == esc[0]
-            escaped = true
+        if esc.len() == 1 && c == esc[0]
+            i += 1
+
+            if i == cs.len() then return Err(RegexError(RegexReason.SimilarEscape, i - 1, "the similar-to pattern ends with its escape"))
+
+            if split && cs[i] == '"'
+                if in_bracket then return sim_unclosed_bracket(bracket_open)
+                if opens.len() > 0 then return sim_unclosed_group(opens[opens.len() - 1])
+
+                separators += 1
+
+                // `{1,1}?` makes the first part prefer the shortest match and `{1,1}` the middle the
+                // longest, whatever is inside them; the third then has the shortest end.
+                separators match
+                    1 -> out.push("){1,1}?((?:")
+                    2 -> out.push("){1,1})(?:")
+                    _ -> return Err(RegexError(RegexReason.SimilarSeparator, i - 1, "a similar-to substring pattern has more than two separators"))
+            else
+                sim_literal(&out, cs[i])
         else if in_bracket
             if c == ']' && i > bracket_start
                 out.push("]")
@@ -53,43 +99,64 @@ similar_to_regex(pattern: string, escape: string) -> Result[string, RegexError]
             else if c == '^' && i == bracket_start
                 out.push("^")
                 bracket_start = i + 1
-            else if c == '[' && i + 1 < cs.len() && cs[i + 1] == ':'
+            else if c == '[' && i + 1 < cs.len() && (cs[i + 1] == ':' || cs[i + 1] == '.' || cs[i + 1] == '=')
+                val kind = cs[i + 1]
                 var j = i + 2
-                var name = str_builder()
+                var word = str_builder()
 
-                while j + 1 < cs.len() && !(cs[j] == ':' && cs[j + 1] == ']')
-                    name.push(s"${to_lower(cs[j])}")
+                while j + 1 < cs.len() && !(cs[j] == kind && cs[j + 1] == ']')
+                    word.push(s"${if kind == ':' then to_lower(cs[j]) else cs[j]}")
                     j += 1
 
-                if j + 1 >= cs.len()
-                    out.push("[")
-                else
-                    val n = name.finish()
-                    out.push("[:")
-                    out.push(if n == "whitespace" then "space" else n)
-                    out.push(":]")
-                    i = j + 1
+                if j + 1 >= cs.len() then return sim_unclosed_bracket(i)
+
+                val w = word.finish()
+                out.push(s"[$kind")
+                out.push(if kind == ':' && w == "whitespace" then "space" else w)
+                out.push(s"$kind]")
+                i = j + 1
             else if c == '\\'
                 out.push("\\\\")
             else
                 out.push(s"$c")
         else
             c match
-                '%' -> out.push(".*")
+                '%' ->
+                    // `%*` repeats the whole `%`, where `.**` would be a quantifier on a quantifier and
+                    // `.*?` a lazy one.
+                    val repeated = i + 1 < cs.len() && (cs[i + 1] == '*' || cs[i + 1] == '+' || cs[i + 1] == '?' || cs[i + 1] == '{')
+                    out.push(if repeated then "(?:.*)" else ".*")
                 '_' -> out.push(".")
                 '[' ->
                     out.push("[")
                     in_bracket = true
+                    bracket_open = i
                     bracket_start = i + 1
+                '(' ->
+                    if i + 1 < cs.len() && cs[i + 1] == '?' then return Err(RegexError(RegexReason.QuantifierOperand, i + 1, "'?' follows nothing it can repeat"))
+
+                    opens.push(i)
+                    out.push(if split then "(?:" else "(")
+                ')' ->
+                    if opens.pop().is_none() then return Err(RegexError(RegexReason.Parentheses, i, "a ')' has no matching '('"))
+
+                    out.push(")")
                 '.' | '^' | '$' | '\\' -> sim_literal(&out, c)
                 _ -> out.push(s"$c")
 
         i += 1
 
-    if escaped then return Err(RegexError(RegexReason.SimilarEscape, cs.len() - 1, "the similar-to pattern ends with its escape"))
+    if in_bracket then return sim_unclosed_bracket(bracket_open)
+    if opens.len() > 0 then return sim_unclosed_group(opens[opens.len() - 1])
+    if split && separators < 2 then return Err(RegexError(RegexReason.SimilarSeparator, cs.len(), "a similar-to substring pattern has fewer than two separators"))
 
     out.push(")$")
     Ok(out.finish())
+end sim_translate
+
+private sim_unclosed_bracket(at: usize) -> Result[string, RegexError] = Err(RegexError(RegexReason.Brackets, at, "a '[' has no matching ']' in its pattern"))
+
+private sim_unclosed_group(at: usize) -> Result[string, RegexError] = Err(RegexError(RegexReason.Parentheses, at, "a '(' has no matching ')' in its pattern"))
 
 /** `c` as an ARE atom matching just itself, inside brackets or out. */
 private sim_literal(out: *StrBuilder, c: char)
@@ -99,8 +166,45 @@ private sim_literal(out: *StrBuilder, c: char)
 
     out.push(s"$c")
 
-/** Whether all of `text` matches ISO `SIMILAR TO` pattern `pattern` with escape `escape`. */
-similar_to_match(text: string, pattern: string, escape: string) -> Result[bool, RegexError]
-    val re = regex_compile_with(similar_to_regex(pattern, escape)?, regex_are_default_flags())?
+/** A compiled `SIMILAR TO` pattern, for testing many texts: a database compiles it once for a column. */
+struct SimilarTo
+    regex: Regex
 
-    Ok(re.is_match(regex_subject(text)))
+    /** `pattern` with escape `escape`, read and refused as `similar_to_regex` does. */
+    compile(pattern: string, escape: string) -> Result[SimilarTo, RegexError] =
+        Ok(SimilarTo(regex_compile_with(similar_to_regex(pattern, escape)?, regex_are_default_flags())?))
+
+    /** Whether all of `text` matches. */
+    is_match(self, text: string) -> bool = self.regex.is_match(regex_subject(text))
+
+/** A compiled `SUBSTRING(… SIMILAR pattern ESCAPE escape)`, for many texts. A search costs
+ * O(text × pattern) whatever the pattern: one pass finds whether the text matches, and a fixed number
+ * more place the parts. Nothing backtracks.
+ */
+struct SimilarSubstring
+    regex: Regex
+
+    /** `pattern` with escape `escape`, read and refused as `similar_substring_regex` does. */
+    compile(pattern: string, escape: string) -> Result[SimilarSubstring, RegexError] =
+        Ok(SimilarSubstring(regex_compile_with(similar_substring_regex(pattern, escape)?, regex_are_default_flags())?))
+
+    /** What the middle part matched, a view of `text`, or `None` where the pattern does not match all of
+     * `text`. A middle that matched nothing is the empty string.
+     */
+    find(self, text: string) -> Option[string] = self.find_span(text).map(s -> text[s.start..<s.end])
+
+    /** The byte extent in `text` of what `find` answers. */
+    find_span(self, text: string) -> Option[Span]
+        val m = self.regex.captures(text)?
+
+        m.group_span(1)
+
+/** Whether all of `text` matches ISO `SIMILAR TO` pattern `pattern` with escape `escape`. */
+similar_to_match(text: string, pattern: string, escape: string) -> Result[bool, RegexError] = Ok(SimilarTo.compile(pattern, escape)?.is_match(text))
+
+/** ISO `SUBSTRING(text SIMILAR pattern ESCAPE escape)`: the part of `text` that the middle of
+ * `pattern`, between its two separators, matches, or `None` (SQL's null) where `pattern` does not match
+ * all of `text`. `similar_substring("foobar", "%#\"o_b#\"%", "#")` is `Some("oob")`. The rules are
+ * `similar_substring_regex`'s; `SimilarSubstring` compiles a pattern once for many texts.
+ */
+similar_substring(text: string, pattern: string, escape: string) -> Result[Option[string], RegexError] = Ok(SimilarSubstring.compile(pattern, escape)?.find(text))

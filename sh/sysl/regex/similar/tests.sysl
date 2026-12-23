@@ -1,13 +1,14 @@
 module sh.sysl.regex.similar
 @tests
 
-import sysl.buf.{Buf, buf}
+import sysl.buf.{Buf, buf, buf_filled}
 import sysl.rand.{Rng, rng}
 import sysl.text.str_builder
-import sh.sysl.regex.RegexReason
+import sh.sysl.regex.{Regex, RegexError, RegexReason, Span}
 
 // SIMILAR TO: the translation, the whole-text match, and a property test against a recursive
-// reference for `%`, `_` and literals.
+// reference for `%`, `_` and literals. SUBSTRING … SIMILAR: each rule by hand, and a property test
+// against the standard's rule applied directly.
 
 private rx_similar(text: string, p: string, escape: string) -> string = similar_to_match(text, p, escape) match
     Ok(b) -> if b then "true" else "false"
@@ -129,3 +130,382 @@ an_invalid_similar_to_pattern_is_refused_when_compiled()
     assert_eq(rx_similar("a", "(a", ""), "invalid")
     assert_eq(rx_similar("a", "[a", ""), "invalid")
     assert_eq(rx_similar("a", "*", ""), "invalid")
+
+@test
+a_similar_to_pattern_cannot_close_the_group_that_anchors_it()
+    assert_eq(rx_refusal(similar_to_regex("a)(b", "")), "parentheses@1")
+    assert_eq(rx_refusal(similar_to_regex("a)|(b", "")), "parentheses@1")
+    assert_eq(rx_refusal(similar_to_regex("a)", "")), "parentheses@1")
+    assert_eq(rx_refusal(similar_to_regex("a((b)", "")), "parentheses@1")
+    assert_eq(rx_similar("a)(b", "a#)#(b", "#"), "true")
+    assert_eq(rx_similar(")(", "[)][(]", ""), "true")
+
+@test
+a_similar_to_pattern_has_no_are_group_options()
+    assert_eq(rx_refusal(similar_to_regex("(?:a)", "")), "quantifier_operand@1")
+    assert_eq(rx_refusal(similar_to_regex("a(?#b)c", "")), "quantifier_operand@2")
+    assert_eq(rx_refusal(similar_to_regex("(?=a)a", "")), "quantifier_operand@1")
+    assert_eq(rx_similar("(?", "[(]#?", "#"), "true")
+
+@test
+a_similar_to_bracket_expression_must_close()
+    assert_eq(rx_refusal(similar_to_regex("ab[c", "")), "brackets@2")
+    assert_eq(rx_refusal(similar_to_regex("a[]", "")), "brackets@1")
+    assert_eq(rx_refusal(similar_to_regex("[[:alpha]", "")), "brackets@1")
+    assert_eq(rx_similar("a%", "[[=a=]]#%", "#"), "true")
+    assert_eq(rx_similar("]%", "[[.].]]#%", "#"), "true")
+
+@test
+a_repeated_percent_repeats_as_a_whole()
+    assert_eq(rx_similar("ab", "a%*", ""), "true")
+    assert_eq(rx_similar("ab", "a%+b", ""), "true")
+    assert_eq(rx_similar("ab", "%?", ""), "true")
+    assert_eq(rx_similar("ab", "%{2}", ""), "true")
+    assert_eq(rx_similar("a", "b%*", ""), "false")
+
+@test
+a_compiled_similar_to_pattern_tests_many_texts()
+    val p = SimilarTo.compile("(a|b)%", "").unwrap()
+
+    assert(p.is_match("apple"))
+    assert(p.is_match("b"))
+    assert(!p.is_match("cab"))
+    assert(!p.is_match(""))
+    assert_eq(SimilarTo.compile("a", "ab").unwrap_err().reason, RegexReason.SimilarEscape)
+    assert_eq(SimilarTo.compile("*", "").unwrap_err().reason, RegexReason.QuantifierOperand)
+
+// ---------------------------------------------------------------------------------------------------
+// SUBSTRING(text SIMILAR pattern ESCAPE escape). Expected values follow ISO/IEC 9075-2 §6.32 General
+// Rule 6: the shortest first part, then the shortest third.
+
+/** What the substring is, in angle brackets, `null`, or the refusal's reason and offset. */
+private rx_sub(text: string, p: string, escape: string) -> string = similar_substring(text, p, escape) match
+    Ok(Some(s)) -> s"<$s>"
+    Ok(None) -> "null"
+    Err(e) -> s"${e.reason.name()}@${e.offset}"
+
+private rx_refusal(r: Result[string, RegexError]) -> string = r match
+    Ok(_) -> "ok"
+    Err(e) -> s"${e.reason.name()}@${e.offset}"
+
+@test
+a_similar_substring_is_what_the_middle_part_matches()
+    assert_eq(rx_sub("foobar", "%#\"o_b#\"%", "#"), "<oob>")
+    assert_eq(rx_sub("foobar", "#\"o_b#\"%", "#"), "null")
+    assert_eq(rx_sub("abc", "a#\"b#\"c", "#"), "<b>")
+    assert_eq(rx_sub("abcd", "a#\"b#\"c", "#"), "null")
+    assert_eq(rx_sub("zabc", "a#\"b#\"c", "#"), "null")
+
+@test
+a_similar_substring_takes_the_shortest_first_part_then_the_shortest_third()
+    assert_eq(rx_sub("aaa", "%#\"a*#\"%", "#"), "<aaa>")
+    assert_eq(rx_sub("aaa", "a*#\"a*#\"a*", "#"), "<aaa>")
+    assert_eq(rx_sub("aaa", "a+#\"a*#\"a+", "#"), "<a>")
+    assert_eq(rx_sub("aaaa", "(a|aa)#\"%#\"(aa|a)", "#"), "<aa>")
+    assert_eq(rx_sub("aaaa", "(aa|a)#\"%#\"(a|aa)", "#"), "<aa>")
+    assert_eq(rx_sub("QxQ", "Q?#\"%#\"Q?", "#"), "<QxQ>")
+    // The first part may have to give up its shortest for the rest to match at all.
+    assert_eq(rx_sub("aab", "a*#\"a?b#\"", "#"), "<ab>")
+    assert_eq(rx_sub("aabb", "a*#\"b*#\"", "#"), "<bb>")
+    // The first part is settled before the third, so a longer middle elsewhere does not win.
+    assert_eq(rx_sub("xaxbb", "%x#\"(a|bb)#\"%", "#"), "<a>")
+
+@test
+a_similar_substring_middle_is_the_longest_whatever_is_inside_it()
+    assert_eq(rx_sub("abab", "#\"(a|ab)(ab|bab)?#\"%", "#"), "<abab>")
+    assert_eq(rx_sub("aaaa", "#\"(a|aa)#\"%", "#"), "<aa>")
+    assert_eq(rx_sub("aaaa", "#\"a{1,3}#\"%", "#"), "<aaa>")
+    assert_eq(rx_sub("aaaa", "%#\"a{2}#\"a*", "#"), "<aa>")
+
+@test
+a_bar_in_a_similar_substring_stays_in_its_part()
+    assert_eq(rx_sub("abd", "a|x#\"b|c#\"d|y", "#"), "<b>")
+    assert_eq(rx_sub("xcy", "a|x#\"b|c#\"d|y", "#"), "<c>")
+    assert_eq(rx_sub("a", "a|x#\"b|c#\"d|y", "#"), "null")
+    assert_eq(rx_sub("y", "a|x#\"b|c#\"d|y", "#"), "null")
+
+@test
+a_similar_substring_part_may_be_empty()
+    assert_eq(rx_sub("abc", "#\"%#\"", "#"), "<abc>")
+    assert_eq(rx_sub("abc", "#\"#\"%", "#"), "<>")
+    assert_eq(rx_sub("abc", "%#\"#\"", "#"), "<>")
+    assert_eq(rx_sub("abc", "ab#\"#\"c", "#"), "<>")
+    assert_eq(rx_sub("", "#\"#\"", "#"), "<>")
+    assert_eq(rx_sub("a", "#\"#\"", "#"), "null")
+    assert_eq(rx_sub("", "%#\"%#\"%", "#"), "<>")
+    assert_eq(rx_sub("", "#\"a#\"", "#"), "null")
+
+@test
+a_similar_substring_needs_exactly_two_separators()
+    assert_eq(rx_sub("a", "a", "#"), "similar_separator@1")
+    assert_eq(rx_sub("a", "", "#"), "similar_separator@0")
+    assert_eq(rx_sub("a", "a\"\"", "#"), "similar_separator@3")
+    assert_eq(rx_sub("ab", "a#\"b", "#"), "similar_separator@4")
+    assert_eq(rx_sub("abc", "a#\"b#\"c#\"", "#"), "similar_separator@7")
+    assert_eq(rx_sub("abc", "#\"#\"#\"#\"", "#"), "similar_separator@4")
+
+@test
+a_similar_substring_needs_an_escape_of_one_character()
+    assert_eq(rx_sub("abc", "a#\"b#\"c", ""), "similar_escape@0")
+    assert_eq(rx_sub("abc", "a#\"b#\"c", "##"), "similar_escape@1")
+    assert_eq(rx_sub("abc", "a#\"b#\"c", "éé"), "similar_escape@1")
+    assert_eq(rx_sub("abc", "a#\"b#\"c#", "#"), "similar_escape@7")
+
+@test
+a_similar_substring_escape_may_be_any_character()
+    assert_eq(rx_sub("abc", "aé\"béé?é\"c", "é"), "<b>")
+    assert_eq(rx_sub("aé%c", "a😀\"é😀%😀\"c", "😀"), "<é%>")
+    assert_eq(rx_sub("abc", "a\\\"b\\\"c", "\\"), "<b>")
+    // The double quote itself: every separator is two of them.
+    assert_eq(rx_sub("foobar", "%\"\"o_b\"\"%", "\""), "<oob>")
+    assert_eq(rx_sub("abc", "%\"\"\"\"c", "\""), "<>")
+    assert_eq(rx_sub("abc", "a\"b\"\"c", "\""), "similar_separator@6")
+    // A metacharacter gives up its meaning to being the escape.
+    assert_eq(rx_sub("a%c", "a%\"%%%\"c", "%"), "<%>")
+    assert_eq(rx_sub("abc", "_|\"_|\"_", "|"), "<b>")
+    assert_eq(rx_sub("a(c", "a(\"(((\"c", "("), "<(>")
+    assert_eq(rx_sub("a[c", "a[\"[[[\"c", "["), "<[>")
+
+@test
+a_similar_substring_escape_makes_other_characters_ordinary()
+    assert_eq(rx_sub("a%b", "a#\"#%#\"b", "#"), "<%>")
+    assert_eq(rx_sub("axb", "a#\"#%#\"b", "#"), "null")
+    assert_eq(rx_sub("a(b", "a#\"#(#\"b", "#"), "<(>")
+    assert_eq(rx_sub("a.b", "a#\".#\"b", "#"), "<.>")
+    assert_eq(rx_sub("axb", "a#\".#\"b", "#"), "null")
+    // An escaped escape, then an ordinary quote, is no separator.
+    assert_eq(rx_sub("a#\"b", "a#\"##\"#\"b", "#"), "<#\">")
+    assert_eq(rx_sub("a\"b\"c", "a\"#\"b#\"\"c", "#"), "<b>")
+
+@test
+each_part_of_a_similar_substring_closes_its_own_parentheses()
+    assert_eq(rx_sub("abc", "(a#\"b)#\"c", "#"), "parentheses@0")
+    assert_eq(rx_sub("abc", "a#\"(b#\")c", "#"), "parentheses@3")
+    assert_eq(rx_sub("abc", "a#\"b)#\"(c", "#"), "parentheses@4")
+    assert_eq(rx_sub("abc", "a#\"b#\"c)", "#"), "parentheses@7")
+    assert_eq(rx_sub("abc", "a#\"b#\"(c", "#"), "parentheses@6")
+    assert_eq(rx_sub("abc", "((a))#\"((b))#\"((c))", "#"), "<b>")
+
+@test
+a_similar_substring_separator_does_not_divide_a_bracket_expression()
+    assert_eq(rx_sub("abc", "a[#\"]b#\"c", "#"), "brackets@1")
+    assert_eq(rx_sub("abc", "a#\"[b#\"]c", "#"), "brackets@3")
+    assert_eq(rx_sub("abc", "[[=a=]#\"b]#\"c", "#"), "brackets@0")
+    // A quote alone is a member, and so is an escaped bracket.
+    assert_eq(rx_sub("a\"c", "a#\"[\"]#\"c", "#"), "<\">")
+    assert_eq(rx_sub("a]c", "a#\"[#]]#\"c", "#"), "<]>")
+    assert_eq(rx_sub("a]c", "a#\"[]]#\"c", "#"), "<]>")
+    assert_eq(rx_sub("a-c", "a#\"[^[:ALNUM:]]#\"c", "#"), "<->")
+
+@test
+each_part_of_a_similar_substring_is_a_pattern_of_its_own()
+    assert_eq(similar_substring("aa", "a#\"*#\"", "#").unwrap_err().reason, RegexReason.QuantifierOperand)
+    assert_eq(similar_substring("aa", "a#\"{2}#\"", "#").unwrap_err().reason, RegexReason.QuantifierOperand)
+    assert_eq(similar_substring("aa", "a#\"a#\"+", "#").unwrap_err().reason, RegexReason.QuantifierOperand)
+    assert_eq(rx_sub("aa", "(?:a)#\"a#\"", "#"), "quantifier_operand@1")
+    assert(similar_substring("aa", "a{1#\",2}#\"", "#").is_err())
+
+@test
+a_similar_substring_wildcard_matches_newlines()
+    assert_eq(rx_sub("x\na\nb\ny", "%#\"a_b#\"%", "#"), "<a\nb>")
+    assert_eq(rx_sub("a\nb\n", "a#\"%#\"", "#"), "<\nb\n>")
+    assert_eq(rx_sub("a\n", "#\"a#\"", "#"), "null")
+
+@test
+a_similar_substring_counts_characters_and_answers_bytes()
+    assert_eq(rx_sub("naïve café", "%#\"c__é#\"", "#"), "<café>")
+    assert_eq(rx_sub("日本語", "_#\"_#\"_", "#"), "<本>")
+    assert_eq(rx_sub("a😀b", "a#\"_#\"b", "#"), "<😀>")
+
+    val p = SimilarSubstring.compile("_#\"_#\"_", "#").unwrap()
+
+    assert_eq(p.find_span("日本語"), Some(Span(3, 6)))
+    assert_eq(p.find_span("日本"), None)
+
+@test
+a_compiled_similar_substring_answers_many_texts()
+    val p = SimilarSubstring.compile("%-#\"[0-9]+#\"-%", "#").unwrap()
+
+    assert_eq(p.find("ab-12-cd"), Some("12"))
+    assert_eq(p.find("-7-"), Some("7"))
+    assert_eq(p.find("ab-cd"), None)
+    assert_eq(p.find("1-2-3-4"), Some("2"))
+    assert_eq(SimilarSubstring.compile("a", "#").unwrap_err().reason, RegexReason.SimilarSeparator)
+
+private rt_built(k: int) -> string
+    var sb = str_builder()
+
+    for i in 0..<k
+        sb.push(s"$i,")
+
+    sb.finish()
+
+/** The answer outlives this function's own `text`, `pattern` and compiled pattern. */
+private rt_kept(k: int) -> string
+    val text = rt_built(k)
+    val p = SimilarSubstring.compile("%,#\"%#\",_,", "#").unwrap()
+
+    p.find(text).unwrap()
+
+@test
+a_similar_substring_outlives_the_text_and_the_pattern_it_came_from()
+    val kept = rt_kept(6)
+    val other = rt_built(6)
+
+    assert_eq(kept, "1,2,3,4")
+    assert_eq(other, "0,1,2,3,4,5,")
+
+@test
+a_similar_substring_translates_to_an_are_whose_one_group_is_the_middle()
+    val p = similar_substring_regex("(a)#\"(b)|%#\"(c)", "#").unwrap()
+
+    assert_eq(p, "^(?:(?:a)){1,1}?((?:(?:b)|.*){1,1})(?:(?:c))$")
+    assert_eq(Regex.compile_are(p, "").unwrap().captures("abc").unwrap().len(), 1)
+
+@test
+a_similar_substring_that_would_make_a_backtracker_exponential_finishes()
+    var t = str_builder()
+
+    for _ in 0..<20000
+        t.push("a")
+
+    val long = t.finish()
+
+    assert_eq(rx_sub(long, "((a*)*)*#\"b#\"((a*)*)*", "#"), "null")
+    assert_eq(rx_sub(long, "((a|a)*)*#\"((a|aa)*)*#\"((a|a)*)*", "#"), s"<$long>")
+    assert_eq(rx_sub(long, "%%%%#\"%a%a%#\"%%%%", "#"), s"<$long>")
+
+// A reference for whole patterns: random trees, each part's language decided by the sets of ends its
+// node can reach, and the text divided by trying every cut in the order the standard gives.
+
+private struct RtNode
+    /** 'a'..'c' a literal, '_', '%', '.' a then b, '|' a or b, '*' '+' '?' of a, 'e' the empty pattern. */
+    kind: char
+    a: usize
+    b: usize
+
+private rt_node(r: *Rng, nodes: Buf[RtNode], depth: u32) -> usize
+    val k = if depth == 0 then r.below(5) else r.below(12)
+    var node = RtNode('a', 0, 0)
+
+    if k == 0
+        node.kind = 'a'
+    else if k == 1
+        node.kind = 'b'
+    else if k == 2
+        node.kind = '_'
+    else if k == 3
+        node.kind = '%'
+    else if k == 4
+        node.kind = 'e'
+    else if k < 9
+        val a = rt_node(r, nodes, depth - 1)
+        node = RtNode(if k < 7 then '.' else '|', a, rt_node(r, nodes, depth - 1))
+    else
+        node = RtNode(if k == 9 then '*' else if k == 10 then '+' else '?', rt_node(r, nodes, depth - 1), 0)
+
+    nodes.push(node)
+    nodes.len() - 1
+
+private rt_text(nodes: Buf[RtNode], n: usize) -> string
+    val x = nodes[n]
+
+    x.kind match
+        'e' -> ""
+        '.' -> s"(${rt_text(nodes, x.a)})(${rt_text(nodes, x.b)})"
+        '|' -> s"${rt_text(nodes, x.a)}|${rt_text(nodes, x.b)}"
+        '*' | '+' | '?' -> s"(${rt_text(nodes, x.a)})${x.kind}"
+        _ -> s"${x.kind}"
+
+/** Which positions node `n` can end at, having started at any position set in `from`. */
+private rt_ends(nodes: Buf[RtNode], n: usize, t: Buf[char], from: Buf[bool]) -> Buf[bool]
+    val x = nodes[n]
+    val size = t.len() + 1
+    val out = buf_filled(size, false)
+
+    if x.kind == '.' then return rt_ends(nodes, x.b, t, rt_ends(nodes, x.a, t, from))
+
+    if x.kind == '|'
+        val a = rt_ends(nodes, x.a, t, from)
+        val b = rt_ends(nodes, x.b, t, from)
+
+        for i in 0..<size
+            out[i] = a[i] || b[i]
+
+        return out
+
+    if x.kind == '*' || x.kind == '+' || x.kind == '?'
+        var reach = from
+
+        if x.kind != '+'
+            for i in 0..<size
+                out[i] = from[i]
+
+        for _ in 0..<(if x.kind == '?' then usize(1) else size)
+            reach = rt_ends(nodes, x.a, t, reach)
+
+            for i in 0..<size
+                if reach[i] then out[i] = true
+
+        return out
+
+    for i in 0..<size
+        if !from[i] then continue
+
+        if x.kind == 'e'
+            out[i] = true
+        else if x.kind == '%'
+            for j in i..<size
+                out[j] = true
+        else if i < t.len() && (x.kind == '_' || t[i] == x.kind)
+            out[i + 1] = true
+
+    out
+
+private rt_matches(nodes: Buf[RtNode], n: usize, t: Buf[char], a: usize, b: usize) -> bool
+    val from = buf_filled(t.len() + 1, false)
+    from[a] = true
+    rt_ends(nodes, n, t, from)[b]
+
+@test
+random_similar_substrings_agree_with_the_standards_rule()
+    var r = rng(0x5e9e_0005, 3)
+    var found = 0
+    var inner = 0
+
+    for _ in 0..<4000
+        val nodes = buf[RtNode]()
+        val r1 = rt_node(&r, nodes, 3)
+        val r2 = rt_node(&r, nodes, 3)
+        val r3 = rt_node(&r, nodes, 3)
+        val tc = buf[char]()
+        var ts = str_builder()
+
+        for _ in 0..<usize(r.below(7))
+            val c = if r.below(2) == 0 then 'a' else 'b'
+            tc.push(c)
+            ts.push(s"$c")
+
+        val text = ts.finish()
+        val n = tc.len()
+        var want = "null"
+
+        // S1 the shortest beginning after which some S2 and S3 exist; then S3 the shortest end.
+        for i in 0..n
+            if want == "null" && rt_matches(nodes, r1, tc, 0, i)
+                for back in 0..n - i
+                    val k = n - back
+
+                    if want == "null" && rt_matches(nodes, r2, tc, i, k) && rt_matches(nodes, r3, tc, k, n)
+                        want = s"<${text[i..<k]}>"
+                        found += 1
+
+                        if i > 0 && k < n then inner += 1
+
+        val pattern = s"${rt_text(nodes, r1)}#\"${rt_text(nodes, r2)}#\"${rt_text(nodes, r3)}"
+
+        assert_eq(rx_sub(text, pattern, "#"), want, s"substring('$text' similar '$pattern')")
+
+    // The comparison means something only if texts match, and are cut inside.
+    assert(found > 1000)
+    assert(inner > 100)

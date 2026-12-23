@@ -17,7 +17,7 @@ matched by code point; every offset the API answers is a byte offset.
 
 ```
 dependencies {
-  regex { git = "github.com/sysl-lang/regex", version = "0.2.0" }
+  regex { git = "github.com/sysl-lang/regex", version = "0.3.0" }
 }
 ```
 
@@ -71,12 +71,48 @@ refuses them: a repetition of a repetition, possessive forms included (`a**`, `a
 A `RegexSubject` (`regex_subject(text)`) prepares a text once for many searches through
 `Regex.find(subject, from)`, which answers code-point positions in a `RegexMatch`.
 
-**`sh.sysl.regex.similar`** is SQL's `SIMILAR TO` (ISO/IEC 9075-2 §8.6): `similar_to_regex(pattern,
-escape)` translates a pattern into the anchored ARE it stands for, and `similar_to_match(text,
-pattern, escape)` answers whether the whole text matches.
+**`sh.sysl.regex.similar`** is SQL's own regular expressions; see
+[SQL's SIMILAR](#sqls-similar).
 
 Limits: a bound `{m,n}` is at most 1000 under RE2's syntax and 255 under ARE, parentheses nest at most 256 deep, and a pattern whose
 compiled program would pass 100,000 instructions is refused as `TooComplex` rather than built.
+
+## SQL's SIMILAR
+
+`sh.sysl.regex.similar` has the predicate `text SIMILAR TO pattern ESCAPE escape` (ISO/IEC 9075-2
+§8.6) and the function `SUBSTRING(text SIMILAR pattern ESCAPE escape)`, each by translation into an
+ARE.
+
+```sysl
+import sh.sysl.regex.similar.{SimilarSubstring, similar_substring, similar_to_match}
+
+similar_to_match("foobar", "%(o|x)b%", "")            // Ok(true)
+similar_substring("foobar", "%#\"o_b#\"%", "#")       // Ok(Some("oob"))
+similar_substring("foobar", "#\"o_b#\"%", "#")        // Ok(None): the pattern must match all of it
+
+val id = SimilarSubstring.compile("%-#\"[0-9]+#\"-%", "#").unwrap()
+id.find("ab-12-cd")                                   // Some("12")
+```
+
+| | |
+|---|---|
+| `similar_to_match(text, pattern, escape) -> Result[bool, RegexError]` | whether the whole text matches |
+| `SimilarTo.compile(pattern, escape)`, `is_match(text)` | the same, compiled once for many texts |
+| `similar_to_regex(pattern, escape) -> Result[string, RegexError]` | the anchored ARE the pattern stands for |
+| `similar_substring(text, pattern, escape) -> Result[Option[string], RegexError]` | what the pattern's middle part matches, a view of `text`; `None` where the pattern does not match the whole text |
+| `SimilarSubstring.compile(pattern, escape)`, `find(text)`, `find_span(text) -> Option[Span]` | the same, compiled once for many texts; its text or its byte extent |
+| `similar_substring_regex(pattern, escape)` | the anchored ARE, whose group 1 is the middle part |
+
+The escape followed by `"` is a separator, and a substring pattern holds exactly two. They divide it
+into three patterns that stand alone: any may be empty, a `|` reaches no further than its part, and
+parentheses and brackets close within the part that opens them. The first part takes the shortest
+beginning of the text that lets the rest match, then the third takes the shortest end, and the middle
+is everything between: SQL:2003's rule and PostgreSQL's. PostgreSQL also accepts one separator or
+none; the standard does not, and here that is `RegexReason.SimilarSeparator`. The escape is exactly
+one character, of any width, and anything else is `SimilarEscape`.
+
+A substring costs O(text × pattern), like any search here: one pass to match and a fixed number to
+place the parts, whatever the parts contain.
 
 ## Deliberately absent
 
@@ -122,7 +158,7 @@ and literal-prefix prefilters; and RE2's remaining options (`never_nl`, `posix_s
 
 ## Tests
 
-`sysl test .` runs 214 tests: random flat, nested and deep patterns whose extents are checked against
+`sysl test .` runs 238 tests: random flat, nested and deep patterns whose extents are checked against
 a backtracking reference and whose groups against a brute-force application of PostgreSQL's
 dissection rules, both written in the test file; the same random patterns under RE2's syntax, whose
 leftmost-first (and, with `longest`, leftmost-longest) extents and groups are checked against the
@@ -130,7 +166,8 @@ backtracking reference's priority order; each RE2 syntax feature, every general 
 class form and ASCII class, the examples RE2's `re2.h` documents (RE2 is BSD-3-Clause, Copyright
 2009 The RE2 Authors; no RE2 test data is vendored), and every RE2 error reason; group placements
 PostgreSQL 16 answers; random
-`SIMILAR TO` wildcard patterns against a recursive reference; PostgreSQL's documented examples;
+`SIMILAR TO` wildcard patterns against a recursive reference; random `SUBSTRING … SIMILAR` patterns
+against the standard's rule applied cut by cut; PostgreSQL's documented examples;
 every error reason; pathological patterns that take a backtracking matcher exponential time; and
 each API function. The suite also passes under AddressSanitizer
 (`SYSL_EXTRA_CFLAGS="-fsanitize=address -g" sysl test .`, `instrumented: address (1 binary)`).
